@@ -11,9 +11,12 @@
 #include <signal.h>
 #endif
 
+#include <cstring>
+#include <functional>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../GenericMipsExecutor.h"
@@ -44,7 +47,7 @@ public:
 	void ClearActiveBlocksInRange(uint32, uint32, bool) override;
 	void PrepareRamOverwrite();
 	void ReprotectActiveBlockPages();
-	void SetDmaReadOnlyWriteFaultHandler(std::function<void()> handler);
+	void SetDmaReadOnlyWriteFaultHandler(std::function<void(uint32, uint32)> handler);
 	bool TryPinDmaReadOnlyRange(uint32 offset, uint32 size);
 	size_t GetPageSize() const { return m_pageSize; }
 
@@ -87,7 +90,17 @@ public:
 private:
 	bool m_trackJitStats = false;
 	JIT_STATS m_jitStats;
-	typedef std::multimap<CachedBlockKey, BasicBlockPtr> CachedBlockMap;
+	struct CachedBlockKeyHash
+	{
+		size_t operator()(const CachedBlockKey& k) const
+		{
+			uint64 lo = 0;
+			std::memcpy(&lo, &k.first, sizeof(lo));
+			return static_cast<size_t>(lo ^ (static_cast<uint64>(k.second) * 0x9e3779b97f4a7c15ULL));
+		}
+	};
+
+	typedef std::unordered_multimap<CachedBlockKey, BasicBlockPtr, CachedBlockKeyHash> CachedBlockMap;
 	CachedBlockMap m_cachedBlocks;
 
 	IdleLoopBlockMap m_idleLoopBlocks;
@@ -100,7 +113,7 @@ private:
 	std::vector<uint8> m_pageProtected;
 	std::vector<uint8> m_dmaPageState; //0=writable, 1=pinned PROT_READ for zero-copy DMA, 2=dynamic
 	std::vector<uint8> m_dmaPageFaults;
-	std::function<void()> m_onDmaReadOnlyWriteFault;
+	std::function<void(uint32, uint32)> m_onDmaReadOnlyWriteFault;
 
 	struct DiskOverlayKey
 	{
@@ -109,13 +122,21 @@ private:
 		uint64 hashLo = 0;
 		uint64 hashHi = 0;
 
-		bool operator<(const DiskOverlayKey& o) const
+		bool operator==(const DiskOverlayKey& o) const
 		{
-			return std::tie(begin, end, hashLo, hashHi) < std::tie(o.begin, o.end, o.hashLo, o.hashHi);
+			return begin == o.begin && end == o.end && hashLo == o.hashLo && hashHi == o.hashHi;
 		}
 	};
 
-	std::map<DiskOverlayKey, CACHED_NATIVE_BLOCK> m_diskOverlayCache;
+	struct DiskOverlayKeyHash
+	{
+		size_t operator()(const DiskOverlayKey& k) const
+		{
+			return static_cast<size_t>(k.hashLo ^ (k.hashHi * 0x9e3779b97f4a7c15ULL) ^ k.begin);
+		}
+	};
+
+	std::unordered_map<DiskOverlayKey, CACHED_NATIVE_BLOCK, DiskOverlayKeyHash> m_diskOverlayCache;
 	std::vector<CACHED_NATIVE_BLOCK> m_newOverlayEntries;
 	std::string m_overlayCachePath;
 	uint64 m_overlayAbiFingerprint = 0;

@@ -61,17 +61,30 @@ enum LINK_SLOT
 //Block outgoing link
 struct BLOCK_OUT_LINK
 {
-	LINK_SLOT slot;    //slot used in the source block
-	uint32 srcAddress; //address of source block
-	bool live;         //live if linked to another block, otherwise, link is pending
+	class CBasicBlock* srcBlock = nullptr;
+	LINK_SLOT slot = LINK_SLOT_NEXT;
+	bool live = false;
 };
 
-//Block outgoing links map (key: target link address, value: struct describing link status)
-typedef std::multimap<uint32, BLOCK_OUT_LINK> BlockOutLinkMap;
+struct BLOCK_OUT_LINK_REF
+{
+	uint32 targetAddress = MIPS_INVALID_PC;
+	uint32 entryIndex = 0;
 
-//When block linking is used, each basic block will maintain pointers
-//to their outgoing link definitions inside the map
-typedef BlockOutLinkMap::iterator BlockOutLinkPointer;
+	bool IsValid() const
+	{
+		return targetAddress != MIPS_INVALID_PC;
+	}
+};
+
+struct BLOCK_INCOMING_BUCKET
+{
+	std::vector<BLOCK_OUT_LINK> entries;
+};
+
+//When block linking is used, each basic block will maintain value handles
+//to their outgoing link definitions inside the target incoming bucket
+typedef BLOCK_OUT_LINK_REF BlockOutLinkPointer;
 
 class CBasicBlock : public std::enable_shared_from_this<CBasicBlock>
 {

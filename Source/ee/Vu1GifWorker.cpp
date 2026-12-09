@@ -7,6 +7,9 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 #include "AlignedAlloc.h"
 #include "FpUtils.h"
 #include "ThreadUtils.h"
@@ -55,6 +58,19 @@ namespace
 			memcpy(dst, src, size);
 		}
 	}
+
+	static inline void CpuPause()
+	{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+		_mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#elif defined(__aarch64__)
+		asm volatile("yield" ::: "memory");
+#else
+		std::this_thread::yield();
+#endif
+	}
 }
 
 bool CVu1GifWorker::m_timingStatsEnabled = false;
@@ -99,6 +115,14 @@ void CVu1GifWorker::Start()
 	m_cachedReadPos = 0;
 	m_pendingWritePos = 0;
 	m_lastCoalescePos = ~0ULL;
+	m_lastVif1WritePos = 0;
+	m_zcMaskCleanPos = 0;
+	m_inFlightZcDirtyWords[0] = 0;
+	m_inFlightZcDirtyWords[1] = 0;
+	for(auto& slot : m_inFlightZcPageMask)
+	{
+		slot.store(0, std::memory_order_relaxed);
+	}
 	m_batchDepth = 0;
 	m_readPos.store(0, std::memory_order_relaxed);
 	m_workerSleeping.store(false, std::memory_order_relaxed);
@@ -185,6 +209,10 @@ bool CVu1GifWorker::EnqueueRaw(CMD_TYPE type, const uint8* data, uint32 size, ui
 				CopyToRing(m_ring + off, data, size);
 				prevHdr->size += size;
 				m_pendingWritePos = nextW;
+				if(type == CMD_VIF1_DMA)
+				{
+					m_lastVif1WritePos = nextW;
+				}
 				if((nextW & RING_MASK) == 0)
 				{
 					m_lastCoalescePos = ~0ULL;
@@ -218,13 +246,13 @@ bool CVu1GifWorker::EnqueueRaw(CMD_TYPE type, const uint8* data, uint32 size, ui
 			if(m_batchDepth > 0 && w != m_writePos.load(std::memory_order_relaxed))
 			{
 				m_lastCoalescePos = ~0ULL;
-				m_writePos.store(w, std::memory_order_release);
+				m_writePos.store(w, std::memory_order_seq_cst);
 			}
 			while((w + totalNeed) - m_cachedReadPos > RING_SIZE)
 			{
 				std::unique_lock lk(m_mutex);
 				m_producerWaitingSpace.store(true, std::memory_order_seq_cst);
-				if(m_workerSleeping.load(std::memory_order_acquire))
+				if(m_workerSleeping.load(std::memory_order_seq_cst))
 				{
 					m_condWork.notify_one();
 				}
@@ -261,6 +289,14 @@ bool CVu1GifWorker::EnqueueRaw(CMD_TYPE type, const uint8* data, uint32 size, ui
 	}
 
 	uint64 nextW = w + need;
+	if(type == CMD_VIF1_DMA || type == CMD_VIF1_DMA_PTR || type == CMD_VIF1_FIFO || type == CMD_GIF_FIFO)
+	{
+		m_lastVif1WritePos = nextW;
+	}
+	if(type == CMD_VIF1_DMA_PTR || type == CMD_GIF_DMA_PTR)
+	{
+		RecordZeroCopyPageRange(arg0, arg1, nextW);
+	}
 	if(m_batchDepth > 0)
 	{
 		m_pendingWritePos = nextW;
@@ -321,6 +357,7 @@ bool CVu1GifWorker::EnqueueVif1Dma(const uint8* data, uint32 size, bool tagInclu
 			memcpy(dst + sizeof(PACKET_HEADER), data, 16);
 #endif
 			m_pendingWritePos = nextW;
+			m_lastVif1WritePos = nextW;
 			if((nextW - m_writePos.load(std::memory_order_relaxed)) >= 65536)
 			{
 				m_lastCoalescePos = ~0ULL;
@@ -362,6 +399,8 @@ bool CVu1GifWorker::EnqueueVif1DmaPtr(uint32 ramOffset, uint32 size)
 			hdr->arg0 = ramOffset;
 			hdr->arg1 = size;
 			m_pendingWritePos = nextW;
+			m_lastVif1WritePos = nextW;
+			RecordZeroCopyPageRange(ramOffset, size, nextW);
 			m_lastCoalescePos = ~0ULL;
 			if((nextW - m_writePos.load(std::memory_order_relaxed)) >= 4096)
 			{
@@ -406,6 +445,7 @@ bool CVu1GifWorker::EnqueueGifDmaPtr(uint32 ramOffset, uint32 size)
 			hdr->arg0 = ramOffset;
 			hdr->arg1 = size;
 			m_pendingWritePos = nextW;
+			RecordZeroCopyPageRange(ramOffset, size, nextW);
 			m_lastCoalescePos = ~0ULL;
 			if((nextW - m_writePos.load(std::memory_order_relaxed)) >= 4096)
 			{
@@ -434,6 +474,53 @@ void CVu1GifWorker::EnqueueGifFifo(uint32 address, uint32 value)
 	EnqueueRaw(CMD_GIF_FIFO, nullptr, 0, address, value);
 }
 
+void CVu1GifWorker::RecordZeroCopyPageRange(uint32 ramOffset, uint32 size, uint64 endPos)
+{
+	if((m_inFlightZcDirtyWords[0] | m_inFlightZcDirtyWords[1]) != 0)
+	{
+		if(m_cachedReadPos >= m_zcMaskCleanPos)
+		{
+			for(uint32 bank = 0; bank < 2; bank++)
+			{
+				uint64 dirty = m_inFlightZcDirtyWords[bank];
+				while(dirty != 0)
+				{
+					uint32 bit = 0;
+					uint64 tmp = dirty;
+					while((tmp & 1ULL) == 0)
+					{
+						tmp >>= 1;
+						bit++;
+					}
+					m_inFlightZcPageMask[bank * 64U + bit].store(0, std::memory_order_relaxed);
+					dirty &= (dirty - 1ULL);
+				}
+				m_inFlightZcDirtyWords[bank] = 0;
+			}
+		}
+	}
+	if(endPos > m_zcMaskCleanPos)
+	{
+		m_zcMaskCleanPos = endPos;
+	}
+	uint32 first4k = std::min<uint32>(ramOffset >> 12, 8191U);
+	uint32 last4k = std::min<uint32>((ramOffset + std::max<uint32>(size, 1U) - 1U) >> 12, 8191U);
+	for(uint32 w = (first4k >> 6); w <= (last4k >> 6); w++)
+	{
+		uint32 lo = (w == (first4k >> 6)) ? (first4k & 63U) : 0U;
+		uint32 hi = (w == (last4k >> 6)) ? (last4k & 63U) : 63U;
+		uint64 rangeMask = (~0ULL >> (63U - (hi - lo))) << lo;
+		uint64 prev = m_inFlightZcPageMask[w].load(std::memory_order_relaxed);
+		uint64 next = prev | rangeMask;
+		if(next != prev)
+		{
+			m_inFlightZcPageMask[w].store(next, std::memory_order_relaxed);
+			std::atomic_signal_fence(std::memory_order_release);
+			m_inFlightZcDirtyWords[w >> 6] |= (1ULL << (w & 63U));
+		}
+	}
+}
+
 void CVu1GifWorker::Sync(SYNC_REASON reason)
 {
 	if(!m_started) return;
@@ -442,12 +529,16 @@ void CVu1GifWorker::Sync(SYNC_REASON reason)
 	{
 		m_lastCoalescePos = ~0ULL;
 		target = m_pendingWritePos;
-		m_writePos.store(target, std::memory_order_release);
-		if(m_workerSleeping.load(std::memory_order_acquire))
+		m_writePos.store(target, std::memory_order_seq_cst);
+		if(m_workerSleeping.load(std::memory_order_seq_cst))
 		{
 			std::lock_guard lk(m_mutex);
 			m_condWork.notify_one();
 		}
+	}
+	if(reason == SYNC_VIF1_REG || reason == SYNC_VUMEM)
+	{
+		target = (std::min)(target, m_lastVif1WritePos);
 	}
 	if(m_cachedReadPos >= target)
 	{
@@ -460,16 +551,36 @@ void CVu1GifWorker::Sync(SYNC_REASON reason)
 	}
 
 	auto t0 = m_timingStatsEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	for(int spin = 0; spin < 128; spin++)
+	{
+		for(int k = 0; k < 16; k++)
+		{
+			CpuPause();
+		}
+		m_cachedReadPos = m_readPos.load(std::memory_order_acquire);
+		if(m_cachedReadPos >= target)
+		{
+			if(m_timingStatsEnabled)
+			{
+				m_syncWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+				m_syncs++;
+				if(reason < SYNC_REASON_MAX) m_syncByReason[reason]++;
+			}
+			return;
+		}
+	}
+
 	{
 		std::unique_lock lk(m_mutex);
 		m_syncRequested.store(true, std::memory_order_seq_cst);
-		if(m_workerSleeping.load(std::memory_order_acquire))
+		if(m_workerSleeping.load(std::memory_order_seq_cst))
 		{
 			m_condWork.notify_one();
 		}
 		m_condDone.wait(lk, [&]() { return m_readPos.load(std::memory_order_acquire) >= target; });
 		m_syncRequested.store(false, std::memory_order_relaxed);
 	}
+	m_cachedReadPos = target;
 	if(m_timingStatsEnabled)
 	{
 		m_syncWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -480,14 +591,57 @@ void CVu1GifWorker::Sync(SYNC_REASON reason)
 
 void CVu1GifWorker::WaitIdleLockFree()
 {
+	WaitIdleLockFreeForPage(~0U, 0);
+}
+
+void CVu1GifWorker::WaitIdleLockFreeForPage(uint32 pageOffset, uint32 pageSize)
+{
 	if(!m_started) return;
 	uint64 target = m_writePos.load(std::memory_order_seq_cst);
 	if(m_cachedReadPos >= target) return;
+	if(pageOffset != ~0U && pageSize != 0)
+	{
+		uint64 zcTarget = m_zcMaskCleanPos;
+		if(zcTarget == 0 || m_cachedReadPos >= zcTarget)
+		{
+			return;
+		}
+		uint64 curRead = m_readPos.load(std::memory_order_acquire);
+		if(curRead > m_cachedReadPos) m_cachedReadPos = curRead;
+		if(curRead >= zcTarget || curRead >= target)
+		{
+			return;
+		}
+		uint32 first4k = std::min<uint32>(pageOffset >> 12, 8191U);
+		uint32 last4k = std::min<uint32>((pageOffset + pageSize - 1U) >> 12, 8191U);
+		bool overlap = false;
+		for(uint32 w = (first4k >> 6); w <= (last4k >> 6); w++)
+		{
+			uint32 lo = (w == (first4k >> 6)) ? (first4k & 63U) : 0U;
+			uint32 hi = (w == (last4k >> 6)) ? (last4k & 63U) : 63U;
+			uint64 rangeMask = (~0ULL >> (63U - (hi - lo))) << lo;
+			if((m_inFlightZcPageMask[w].load(std::memory_order_acquire) & rangeMask) != 0)
+			{
+				overlap = true;
+				break;
+			}
+		}
+		if(!overlap)
+		{
+			return;
+		}
+		target = (std::min)(target, zcTarget);
+	}
+	uint32 spin = 0;
 	while(m_readPos.load(std::memory_order_acquire) < target)
 	{
-		std::this_thread::yield();
+		CpuPause();
+		if((++spin & 63U) == 0)
+		{
+			std::this_thread::yield();
+		}
 	}
-	m_cachedReadPos = target;
+	if(target > m_cachedReadPos) m_cachedReadPos = target;
 }
 
 void CVu1GifWorker::ResetDeferred()
@@ -793,10 +947,10 @@ void CVu1GifWorker::ThreadProc()
 				batchPkts++;
 				if((batchPkts >= 32) || ((r - publishedR) >= 65536) || (r >= w))
 				{
-					m_readPos.store(r, std::memory_order_release);
+					m_readPos.store(r, std::memory_order_seq_cst);
 					publishedR = r;
 					batchPkts = 0;
-					if(m_producerWaitingSpace.load(std::memory_order_acquire))
+					if(m_producerWaitingSpace.load(std::memory_order_seq_cst))
 					{
 						std::lock_guard lk(m_mutex);
 						m_condDone.notify_one();
@@ -813,7 +967,7 @@ void CVu1GifWorker::ThreadProc()
 				uint64 dt = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 				m_workerBusyNs.fetch_add(dt, std::memory_order_relaxed);
 			}
-			if(m_syncRequested.load(std::memory_order_acquire))
+			if(m_syncRequested.load(std::memory_order_seq_cst))
 			{
 				std::lock_guard lk(m_mutex);
 				m_condDone.notify_all();
@@ -826,9 +980,9 @@ void CVu1GifWorker::ThreadProc()
 			break;
 		}
 
-		//Short spin before sleeping to avoid futex latency between bursts within a frame.
+		//Short spin (~30us) before sleeping to avoid futex latency between bursts within a frame.
 		bool gotWork = false;
-		for(int spin = 0; spin < 128; spin++)
+		for(int spin = 0; spin < 1024; spin++)
 		{
 			if(m_writePos.load(std::memory_order_acquire) != r ||
 			   m_stop.load(std::memory_order_acquire))
@@ -836,13 +990,16 @@ void CVu1GifWorker::ThreadProc()
 				gotWork = true;
 				break;
 			}
-			std::this_thread::yield();
+			for(int k = 0; k < 8; k++)
+			{
+				CpuPause();
+			}
 		}
 		if(gotWork) continue;
 
 		std::unique_lock lk(m_mutex);
 		m_workerSleeping.store(true, std::memory_order_seq_cst);
-		if(m_syncRequested.load(std::memory_order_acquire))
+		if(m_syncRequested.load(std::memory_order_seq_cst))
 		{
 			m_condDone.notify_all();
 		}

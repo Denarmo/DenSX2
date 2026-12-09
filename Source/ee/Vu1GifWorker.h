@@ -70,6 +70,7 @@ namespace Ee
 
 		void Sync(SYNC_REASON reason);
 		void WaitIdleLockFree();
+		void WaitIdleLockFreeForPage(uint32 pageOffset, uint32 pageSize);
 		void RecordZeroCopyFault()
 		{
 			if(m_timingStatsEnabled) m_zcFaults++;
@@ -137,6 +138,8 @@ namespace Ee
 		void OnPath3Unmasked();
 		void AppendDeferredPath3(const uint8* data, uint32 size);
 
+		void RecordZeroCopyPageRange(uint32 ramOffset, uint32 size, uint64 endPos);
+
 		std::shared_ptr<CVpu>& m_vpu1;
 		CGIF& m_gif;
 		uint8* m_eeRam = nullptr;
@@ -146,18 +149,23 @@ namespace Ee
 		bool m_started = false;
 		std::atomic<bool> m_stop{false};
 
-		alignas(64) std::atomic<uint64> m_writePos{0};
+		alignas(128) std::atomic<uint64> m_writePos{0};
 		uint64 m_cachedReadPos = 0;
 		uint64 m_pendingWritePos = 0;
 		uint64 m_lastCoalescePos = ~0ULL;
+		uint64 m_lastVif1WritePos = 0;
+		uint64 m_zcMaskCleanPos = 0;
+		uint64 m_inFlightZcDirtyWords[2] = {};
 		uint32 m_batchDepth = 0;
 
-		alignas(64) std::atomic<uint64> m_readPos{0};
+		alignas(128) std::atomic<uint64> m_readPos{0};
 
-		alignas(64) std::atomic<bool> m_workerSleeping{false};
+		alignas(128) std::atomic<bool> m_workerSleeping{false};
 
-		alignas(64) std::atomic<bool> m_producerWaitingSpace{false};
+		alignas(128) std::atomic<bool> m_producerWaitingSpace{false};
 		std::atomic<bool> m_syncRequested{false};
+
+		alignas(128) std::atomic<uint64> m_inFlightZcPageMask[128]{};
 
 		std::mutex m_mutex;
 		std::condition_variable m_condWork;

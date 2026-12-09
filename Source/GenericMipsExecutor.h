@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include "MIPS.h"
 #include "BasicBlock.h"
 
@@ -39,6 +42,7 @@ public:
 	    , m_addressMask(maxAddress - 1)
 	    , m_blockCategory(blockCategory)
 	    , m_blockLookup(m_emptyBlock.get(), maxAddress)
+	    , m_pageBlocks(std::max<size_t>(1, (maxAddress + 4095U) >> 12))
 	{
 		m_emptyBlock->Compile();
 		ResetBlockOutLinks(m_emptyBlock.get());
@@ -151,6 +155,10 @@ public:
 		m_blockLookup.Clear();
 		m_blocks.clear();
 		m_blockOutLinks.clear();
+		for(auto& bucket : m_pageBlocks)
+		{
+			bucket.clear();
+		}
 #ifdef DEBUGGER_INCLUDED
 		m_mustBreak = false;
 #endif
@@ -193,12 +201,70 @@ protected:
 		return !block->IsEmpty();
 	}
 
+	void AddBlockToPageBuckets(CBasicBlock* block)
+	{
+		uint32 begin = block->GetBeginAddress();
+		uint32 end = block->GetEndAddress();
+		if(begin <= end && end < m_maxAddress)
+		{
+			size_t firstPage = begin >> 12;
+			size_t lastPage = std::min<size_t>(m_pageBlocks.size() - 1, end >> 12);
+			for(size_t p = firstPage; p <= lastPage; p++)
+			{
+				m_pageBlocks[p].push_back(block);
+			}
+		}
+	}
+
+	void RemoveBlockFromPageBuckets(CBasicBlock* block)
+	{
+		uint32 begin = block->GetBeginAddress();
+		uint32 end = block->GetEndAddress();
+		if(begin <= end && end < m_maxAddress)
+		{
+			size_t firstPage = begin >> 12;
+			size_t lastPage = std::min<size_t>(m_pageBlocks.size() - 1, end >> 12);
+			for(size_t p = firstPage; p <= lastPage; p++)
+			{
+				auto& bucket = m_pageBlocks[p];
+				for(size_t i = 0; i < bucket.size(); i++)
+				{
+					if(bucket[i] == block)
+					{
+						bucket[i] = bucket.back();
+						bucket.pop_back();
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	bool HasCompiledBlockInRange(uint32 start, uint32 end) const
+	{
+		if(m_pageBlocks.empty() || start >= m_maxAddress) return false;
+		size_t firstPage = start >> 12;
+		size_t lastPage = std::min<size_t>(m_pageBlocks.size() - 1, end >> 12);
+		for(size_t p = firstPage; p <= lastPage; p++)
+		{
+			for(const CBasicBlock* block : m_pageBlocks[p])
+			{
+				if(RangesOverlap(block->GetBeginAddress(), block->GetEndAddress(), start, end))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	void CreateBlock(uint32 start, uint32 end)
 	{
 		assert(!HasBlockAt(start));
 		auto block = BlockFactory(m_context, start, end);
 		ResetBlockOutLinks(block.get());
 		m_blockLookup.AddBlock(block.get());
+		AddBlockToPageBuckets(block.get());
 		m_blocks.insert(std::move(block));
 	}
 
@@ -206,7 +272,7 @@ protected:
 	{
 		for(uint32 i = 0; i < LINK_SLOT_MAX; i++)
 		{
-			block->SetOutLink(static_cast<LINK_SLOT>(i), std::end(m_blockOutLinks));
+			block->SetOutLink(static_cast<LINK_SLOT>(i), BLOCK_OUT_LINK_REF{});
 		}
 	}
 
@@ -221,55 +287,47 @@ protected:
 	{
 		auto block = m_blockLookup.FindBlockAt(startAddress);
 
+		auto insertOutLink = [&](LINK_SLOT linkSlot, uint32 targetAddress) {
+			auto& entries = m_blockOutLinks[targetAddress].entries;
+			uint32 idx = static_cast<uint32>(entries.size());
+			entries.push_back(BLOCK_OUT_LINK{block, linkSlot, false});
+			block->SetOutLink(linkSlot, BLOCK_OUT_LINK_REF{targetAddress, idx});
+
+			auto targetBlock = m_blockLookup.FindBlockAt(targetAddress);
+			if(!targetBlock->IsEmpty())
+			{
+				block->LinkBlock(linkSlot, targetBlock);
+				entries[idx].live = true;
+			}
+		};
+
 		if(block->HasLinkSlot(LINK_SLOT_NEXT))
 		{
 			uint32 nextBlockAddress = (endAddress + 4) & m_addressMask;
-			const auto linkSlot = LINK_SLOT_NEXT;
-			auto link = m_blockOutLinks.insert(std::make_pair(nextBlockAddress, BLOCK_OUT_LINK{linkSlot, startAddress, false}));
-			block->SetOutLink(linkSlot, link);
-
-			auto nextBlock = m_blockLookup.FindBlockAt(nextBlockAddress);
-			if(!nextBlock->IsEmpty())
-			{
-				block->LinkBlock(linkSlot, nextBlock);
-				link->second.live = true;
-			}
+			insertOutLink(LINK_SLOT_NEXT, nextBlockAddress);
 		}
 		else
 		{
-			block->SetOutLink(LINK_SLOT_NEXT, std::end(m_blockOutLinks));
+			block->SetOutLink(LINK_SLOT_NEXT, BLOCK_OUT_LINK_REF{});
 		}
 
 		if((branchAddress != MIPS_INVALID_PC) && block->HasLinkSlot(LINK_SLOT_BRANCH))
 		{
 			branchAddress &= m_addressMask;
-			const auto linkSlot = LINK_SLOT_BRANCH;
-			auto link = m_blockOutLinks.insert(std::make_pair(branchAddress, BLOCK_OUT_LINK{linkSlot, startAddress, false}));
-			block->SetOutLink(linkSlot, link);
-
-			auto branchBlock = m_blockLookup.FindBlockAt(branchAddress);
-			if(!branchBlock->IsEmpty())
-			{
-				block->LinkBlock(linkSlot, branchBlock);
-				link->second.live = true;
-			}
+			insertOutLink(LINK_SLOT_BRANCH, branchAddress);
 		}
 		else
 		{
-			block->SetOutLink(LINK_SLOT_BRANCH, std::end(m_blockOutLinks));
+			block->SetOutLink(LINK_SLOT_BRANCH, BLOCK_OUT_LINK_REF{});
 		}
 
 		//Resolve any block links that could be valid now that block has been created
+		if(auto bucketIt = m_blockOutLinks.find(startAddress); bucketIt != m_blockOutLinks.end())
 		{
-			auto lowerBound = m_blockOutLinks.lower_bound(startAddress);
-			auto upperBound = m_blockOutLinks.upper_bound(startAddress);
-			for(auto blockLinkIterator = lowerBound; blockLinkIterator != upperBound; blockLinkIterator++)
+			for(auto& blockLink : bucketIt->second.entries)
 			{
-				auto& blockLink = blockLinkIterator->second;
 				if(blockLink.live) continue;
-				auto referringBlock = m_blockLookup.FindBlockAt(blockLink.srcAddress);
-				if(referringBlock->IsEmpty()) continue;
-				referringBlock->LinkBlock(blockLink.slot, block);
+				blockLink.srcBlock->LinkBlock(blockLink.slot, block);
 				blockLink.live = true;
 			}
 		}
@@ -316,64 +374,83 @@ protected:
 		}
 	}
 
-	//Unlink and removes block from all of our bookkeeping structures
+	//Unlink and remove block from all outgoing link buckets
 	void OrphanBlock(CBasicBlock* block)
 	{
 		auto orphanBlockLinkSlot =
 		    [&](LINK_SLOT linkSlot) {
-			    auto link = block->GetOutLink(linkSlot);
-			    if(link != std::end(m_blockOutLinks))
+			    auto ref = block->GetOutLink(linkSlot);
+			    if(!ref.IsValid()) return;
+			    block->SetOutLink(linkSlot, BLOCK_OUT_LINK_REF{});
+			    auto bucketIt = m_blockOutLinks.find(ref.targetAddress);
+			    if(bucketIt == m_blockOutLinks.end()) return;
+			    auto& entries = bucketIt->second.entries;
+			    assert(ref.entryIndex < entries.size());
+			    if(entries[ref.entryIndex].live)
 			    {
-				    if(link->second.live)
-				    {
-					    block->UnlinkBlock(linkSlot);
-				    }
-				    block->SetOutLink(linkSlot, std::end(m_blockOutLinks));
-				    m_blockOutLinks.erase(link);
+				    block->UnlinkBlock(linkSlot);
+			    }
+			    uint32 lastIndex = static_cast<uint32>(entries.size() - 1);
+			    if(ref.entryIndex != lastIndex)
+			    {
+				    entries[ref.entryIndex] = entries[lastIndex];
+				    entries[ref.entryIndex].srcBlock->SetOutLink(entries[ref.entryIndex].slot, ref);
+			    }
+			    entries.pop_back();
+			    if(entries.empty())
+			    {
+				    m_blockOutLinks.erase(bucketIt);
 			    }
 		    };
 		orphanBlockLinkSlot(LINK_SLOT_NEXT);
 		orphanBlockLinkSlot(LINK_SLOT_BRANCH);
 	}
 
+	void UnlinkIncomingBlocks(CBasicBlock* block)
+	{
+		if(auto bucketIt = m_blockOutLinks.find(block->GetBeginAddress()); bucketIt != m_blockOutLinks.end())
+		{
+			for(auto& blockLink : bucketIt->second.entries)
+			{
+				if(!blockLink.live) continue;
+				blockLink.srcBlock->UnlinkBlock(blockLink.slot);
+				blockLink.live = false;
+			}
+		}
+	}
+
 	void ClearActiveBlocksInRangeInternal(uint32 start, uint32 end, CBasicBlock* protectedBlock)
 	{
-		//Widen scan range since blocks starting before the range can end in the range
-		uint32 scanStart = static_cast<uint32>(std::max<int64>(0, static_cast<uint64>(start) - MAX_BLOCK_SIZE));
-		uint32 scanEnd = end;
-		assert(scanEnd > scanStart);
+		if(m_pageBlocks.empty() || start >= m_maxAddress) return;
+		uint32 inclusiveEnd = (end > start) ? (end - 1) : end;
+		size_t firstPage = start >> 12;
+		size_t lastPage = std::min<size_t>(m_pageBlocks.size() - 1, inclusiveEnd >> 12);
 
-		std::set<CBasicBlock*> clearedBlocks;
-		for(uint32 address = scanStart; address < scanEnd; address += instructionSize)
+		std::vector<CBasicBlock*> clearedBlocks;
+		for(size_t p = firstPage; p <= lastPage; p++)
 		{
-			auto block = m_blockLookup.FindBlockAt(address);
-			if(block->IsEmpty()) continue;
-			if(block == protectedBlock) continue;
-			if(!RangesOverlap(block->GetBeginAddress(), block->GetEndAddress(), start, end)) continue;
-			clearedBlocks.insert(block);
-			m_blockLookup.DeleteBlock(block);
+			for(CBasicBlock* block : m_pageBlocks[p])
+			{
+				if(block == protectedBlock) continue;
+				if(!RangesOverlap(block->GetBeginAddress(), block->GetEndAddress(), start, inclusiveEnd)) continue;
+				if(std::find(clearedBlocks.begin(), clearedBlocks.end(), block) == clearedBlocks.end())
+				{
+					clearedBlocks.push_back(block);
+				}
+			}
 		}
 
-		//Remove pending block link entries for the blocks that are about to be cleared
-		for(auto& block : clearedBlocks)
+		for(auto* block : clearedBlocks)
 		{
+			m_blockLookup.DeleteBlock(block);
+			RemoveBlockFromPageBuckets(block);
 			OrphanBlock(block);
 		}
 
-		//Undo all stale links
-		for(auto& block : clearedBlocks)
+		//Undo all stale incoming links
+		for(auto* block : clearedBlocks)
 		{
-			auto lowerBound = m_blockOutLinks.lower_bound(block->GetBeginAddress());
-			auto upperBound = m_blockOutLinks.upper_bound(block->GetBeginAddress());
-			for(auto blockLinkIterator = lowerBound; blockLinkIterator != upperBound; blockLinkIterator++)
-			{
-				auto& blockLink = blockLinkIterator->second;
-				if(!blockLink.live) continue;
-				auto referringBlock = m_blockLookup.FindBlockAt(blockLink.srcAddress);
-				if(referringBlock->IsEmpty()) continue;
-				referringBlock->UnlinkBlock(blockLink.slot);
-				blockLink.live = false;
-			}
+			UnlinkIncomingBlocks(block);
 		}
 
 		if(!clearedBlocks.empty() && protectedBlock)
@@ -390,13 +467,14 @@ protected:
 
 	BlockStore m_blocks;
 	BasicBlockPtr m_emptyBlock;
-	BlockOutLinkMap m_blockOutLinks;
+	std::unordered_map<uint32, BLOCK_INCOMING_BUCKET> m_blockOutLinks;
 	CMIPS& m_context;
 	uint32 m_maxAddress = 0;
 	uint32 m_addressMask = 0;
 	BLOCK_CATEGORY m_blockCategory = BLOCK_CATEGORY_UNKNOWN;
 
 	BlockLookupType m_blockLookup;
+	std::vector<std::vector<CBasicBlock*>> m_pageBlocks;
 
 #ifdef DEBUGGER_INCLUDED
 	bool m_mustBreak = false;

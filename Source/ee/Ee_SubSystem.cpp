@@ -198,8 +198,8 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 
 	SetupEePageTable();
 	m_vu1GifWorker.SetEeRam(m_ram);
-	static_cast<CEeExecutor*>(m_EE.m_executor.get())->SetDmaReadOnlyWriteFaultHandler([this]() {
-		m_vu1GifWorker.WaitIdleLockFree();
+	static_cast<CEeExecutor*>(m_EE.m_executor.get())->SetDmaReadOnlyWriteFaultHandler([this](uint32 pageOffset, uint32 pageSize) {
+		m_vu1GifWorker.WaitIdleLockFreeForPage(pageOffset, pageSize);
 		m_vu1GifWorker.RecordZeroCopyFault();
 	});
 	m_vu1GifWorker.Start();

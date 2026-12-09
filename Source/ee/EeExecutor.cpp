@@ -177,7 +177,7 @@ void CEeExecutor::Reset()
 	}
 	if(m_onDmaReadOnlyWriteFault)
 	{
-		m_onDmaReadOnlyWriteFault();
+		m_onDmaReadOnlyWriteFault(~0U, 0);
 	}
 	SetMemoryProtected(m_ram, PS2::EE_RAM_SIZE, false);
 	std::fill(m_pageDataFaults.begin(), m_pageDataFaults.end(), 0);
@@ -199,7 +199,7 @@ void CEeExecutor::PrepareRamOverwrite()
 {
 	if(m_onDmaReadOnlyWriteFault)
 	{
-		m_onDmaReadOnlyWriteFault();
+		m_onDmaReadOnlyWriteFault(~0U, 0);
 	}
 	SetMemoryProtected(m_ram, PS2::EE_RAM_SIZE, false);
 	std::fill(m_pageDataFaults.begin(), m_pageDataFaults.end(), 0);
@@ -207,7 +207,7 @@ void CEeExecutor::PrepareRamOverwrite()
 	std::fill(m_dmaPageFaults.begin(), m_dmaPageFaults.end(), 0);
 }
 
-void CEeExecutor::SetDmaReadOnlyWriteFaultHandler(std::function<void()> handler)
+void CEeExecutor::SetDmaReadOnlyWriteFaultHandler(std::function<void(uint32, uint32)> handler)
 {
 	m_onDmaReadOnlyWriteFault = std::move(handler);
 }
@@ -276,12 +276,20 @@ void CEeExecutor::ReprotectActiveBlockPages()
 			touched[p] = 1;
 		}
 	}
-	for(size_t p = 0; p < touched.size(); p++)
+	size_t p = 0;
+	while(p < touched.size())
 	{
-		if(touched[p] && m_pageDataFaults[p] < 8)
+		if(!touched[p] || m_pageDataFaults[p] >= 8)
 		{
-			SetMemoryProtected(m_ram + (p * m_pageSize), m_pageSize, true);
+			p++;
+			continue;
 		}
+		size_t runStart = p;
+		while(p < touched.size() && touched[p] && m_pageDataFaults[p] < 8)
+		{
+			p++;
+		}
+		SetMemoryProtected(m_ram + (runStart * m_pageSize), (p - runStart) * m_pageSize, true);
 	}
 }
 
@@ -314,6 +322,7 @@ void CEeExecutor::FlushInstructionCache()
 	for(const auto& block : staleBlocks)
 	{
 		m_blockLookup.DeleteBlock(block.get());
+		RemoveBlockFromPageBuckets(block.get());
 		OrphanBlock(block.get());
 		if(m_pageSize != 0)
 		{
@@ -327,11 +336,15 @@ void CEeExecutor::FlushInstructionCache()
 				{
 					if(p < m_dmaPageState.size() && m_dmaPageState[p] == 1)
 					{
-						if(m_onDmaReadOnlyWriteFault) m_onDmaReadOnlyWriteFault();
+						if(m_onDmaReadOnlyWriteFault) m_onDmaReadOnlyWriteFault(static_cast<uint32>(p * m_pageSize), static_cast<uint32>(m_pageSize));
 						m_dmaPageState[p] = 0;
 					}
-					SetMemoryProtected(m_ram + (p * m_pageSize), m_pageSize, false);
 					m_pageDataFaults[p] = 0;
+				}
+				if(firstPage <= lastPage && firstPage < m_pageDataFaults.size())
+				{
+					size_t clampedLast = std::min(lastPage, m_pageDataFaults.size() - 1);
+					SetMemoryProtected(m_ram + (firstPage * m_pageSize), (clampedLast - firstPage + 1) * m_pageSize, false);
 				}
 			}
 		}
@@ -339,17 +352,7 @@ void CEeExecutor::FlushInstructionCache()
 
 	for(const auto& block : staleBlocks)
 	{
-		auto lowerBound = m_blockOutLinks.lower_bound(block->GetBeginAddress());
-		auto upperBound = m_blockOutLinks.upper_bound(block->GetBeginAddress());
-		for(auto it = lowerBound; it != upperBound; ++it)
-		{
-			auto& blockLink = it->second;
-			if(!blockLink.live) continue;
-			auto referringBlock = m_blockLookup.FindBlockAt(blockLink.srcAddress);
-			if(referringBlock->IsEmpty()) continue;
-			referringBlock->UnlinkBlock(blockLink.slot);
-			blockLink.live = false;
-		}
+		UnlinkIncomingBlocks(block.get());
 	}
 
 	for(const auto& block : staleBlocks)
@@ -495,6 +498,7 @@ void CEeExecutor::WarmPreloadOverlays()
 
 		ResetBlockOutLinks(block.get());
 		m_blockLookup.AddBlock(block.get());
+		AddBlockToPageBuckets(block.get());
 		m_blocks.insert(block);
 
 		uint32 branchTarget = MIPS_INVALID_PC;
@@ -695,12 +699,20 @@ void CEeExecutor::InitAotForElf(const std::string& exeName, uint32 entryPoint, c
 		{
 			SetupBlockLinks(pl.begin, pl.end, pl.branchTarget);
 		}
-		for(size_t p = 0; p < touchedPages.size(); p++)
+		size_t tp = 0;
+		while(tp < touchedPages.size())
 		{
-			if(touchedPages[p] && m_pageDataFaults[p] < 8)
+			if(!touchedPages[tp] || m_pageDataFaults[tp] >= 8)
 			{
-				SetMemoryProtected(m_ram + (p * m_pageSize), m_pageSize, true);
+				tp++;
+				continue;
 			}
+			size_t runStart = tp;
+			while(tp < touchedPages.size() && touchedPages[tp] && m_pageDataFaults[tp] < 8)
+			{
+				tp++;
+			}
+			SetMemoryProtected(m_ram + (runStart * m_pageSize), (tp - runStart) * m_pageSize, true);
 		}
 		m_aotStats.elfBlocksLoaded = loadedCount;
 #endif
@@ -853,12 +865,20 @@ void CEeExecutor::InitAotForElf(const std::string& exeName, uint32 entryPoint, c
 	{
 		SetupBlockLinks(pl.begin, pl.end, pl.branchTarget);
 	}
-	for(size_t p = 0; p < touchedPages.size(); p++)
+	size_t tp = 0;
+	while(tp < touchedPages.size())
 	{
-		if(touchedPages[p] && m_pageDataFaults[p] < 8)
+		if(!touchedPages[tp] || m_pageDataFaults[tp] >= 8)
 		{
-			SetMemoryProtected(m_ram + (p * m_pageSize), m_pageSize, true);
+			tp++;
+			continue;
 		}
+		size_t runStart = tp;
+		while(tp < touchedPages.size() && touchedPages[tp] && m_pageDataFaults[tp] < 8)
+		{
+			tp++;
+		}
+		SetMemoryProtected(m_ram + (runStart * m_pageSize), (tp - runStart) * m_pageSize, true);
 	}
 #endif
 
@@ -888,7 +908,7 @@ void CEeExecutor::ClearActiveBlocksInRange(uint32 start, uint32 end, bool execut
 		}
 		if(needsDmaSync && m_onDmaReadOnlyWriteFault)
 		{
-			m_onDmaReadOnlyWriteFault();
+			m_onDmaReadOnlyWriteFault(start, std::max<uint32>(rangeSize, static_cast<uint32>(m_pageSize)));
 		}
 		for(size_t p = firstPage; p <= lastPage && p < m_pageDataFaults.size(); p++)
 		{
@@ -961,8 +981,7 @@ BasicBlockPtr CEeExecutor::BlockFactory(CMIPS& context, uint32 start, uint32 end
 	bool isCacheableBlock = !hasBreakpoint && !blockFpRoundingModeOverride.has_value() && !isIdleLoopBlockOverride && !fpUseAccurateAddSub;
 	if(isCacheableBlock)
 	{
-		auto beginBlockIterator = m_cachedBlocks.lower_bound(blockKey);
-		auto endBlockIterator = m_cachedBlocks.upper_bound(blockKey);
+		auto [beginBlockIterator, endBlockIterator] = m_cachedBlocks.equal_range(blockKey);
 		for(auto blockIterator = beginBlockIterator; blockIterator != endBlockIterator; blockIterator++)
 		{
 			const auto& basicBlock(blockIterator->second);
@@ -1072,7 +1091,7 @@ bool CEeExecutor::HandleAccessFault(intptr_t ptr)
 		{
 			if(m_onDmaReadOnlyWriteFault)
 			{
-				m_onDmaReadOnlyWriteFault();
+				m_onDmaReadOnlyWriteFault(pageAddr, static_cast<uint32>(m_pageSize));
 			}
 			if(pageIdx < m_dmaPageFaults.size() && m_dmaPageFaults[pageIdx] < 255)
 			{
@@ -1083,17 +1102,7 @@ bool CEeExecutor::HandleAccessFault(intptr_t ptr)
 		//Check whether the write falls inside any compiled block (covering up to a 16-byte SQ write).
 		uint32 writeStart = faultAddr & ~0xFU;
 		uint32 writeEnd = writeStart + 15;
-		uint32 scanStart = (writeStart >= MAX_BLOCK_SIZE) ? (writeStart - MAX_BLOCK_SIZE) : 0;
-		bool hitCompiledCode = false;
-		for(uint32 a = scanStart; a <= writeEnd && a < PS2::EE_RAM_SIZE; a += 4)
-		{
-			auto block = m_blockLookup.FindBlockAt(a);
-			if(!block->IsEmpty() && (block->GetEndAddress() >= writeStart))
-			{
-				hitCompiledCode = true;
-				break;
-			}
-		}
+		bool hitCompiledCode = HasCompiledBlockInRange(writeStart, writeEnd);
 		if(!hitCompiledCode)
 		{
 			if(!wasDmaPinned)
