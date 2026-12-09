@@ -39,7 +39,7 @@ std::string CNativeCodeCache::m_cacheDir;
 namespace
 {
 	constexpr char AOT_MAGIC[8] = {'D', 'N', 'S', 'X', '2', 'A', 'O', 'T'};
-	constexpr uint32 AOT_FORMAT_VERSION = 21;
+	constexpr uint32 AOT_FORMAT_VERSION = 22;
 	constexpr uint32 MAX_CACHED_BLOCKS_PER_FILE = 262144;
 	constexpr uint32 MAX_BLOCK_CODE_SIZE = 2 * 1024 * 1024;
 	constexpr uint32 MAX_BLOCK_RELOCS = 65536;
