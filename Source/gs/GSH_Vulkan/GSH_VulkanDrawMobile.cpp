@@ -1,4 +1,6 @@
 #include "GSH_VulkanDrawMobile.h"
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -11,6 +13,7 @@
 #include "vulkan/Utils.h"
 #include "nuanceur/Builder.h"
 #include "nuanceur/generators/SpirvShaderGenerator.h"
+#include "../../ThreadAffinity.h"
 #include "../GSHandler.h"
 #include "../GsPixelFormats.h"
 
@@ -47,6 +50,13 @@ CDrawMobile::CDrawMobile(const ContextPtr& context, const FrameCommandBufferPtr&
 {
 	CreateSharedLayouts();
 	CreateRenderPasses();
+	for(uint32 p = 0; p < 3; p++)
+	{
+		PIPELINE_CAPS vsCaps;
+		vsCaps <<= 0;
+		vsCaps.primitiveType = p;
+		m_drawVertexShaders[p] = CreateVertexShader(vsCaps);
+	}
 	EnsureDepthSlotAllocated(0);
 	EnsureColorSlotAllocated(0);
 
@@ -62,10 +72,17 @@ CDrawMobile::CDrawMobile(const ContextPtr& context, const FrameCommandBufferPtr&
 	}
 	m_pendingDraws.reserve(256);
 	m_pendingSlices.reserve(512);
+	StartPsoWorkers();
+	EnqueueWarmupPipelines();
 }
 
 CDrawMobile::~CDrawMobile()
 {
+	StopPsoWorkers();
+	for(auto& vs : m_drawVertexShaders)
+	{
+		vs.Reset();
+	}
 	for(uint32 i = 0; i < MAX_FRAMES; i++)
 	{
 		if(m_indexBufferPtrs[i])
@@ -135,6 +152,46 @@ CDrawMobile::~CDrawMobile()
 uint32 CDrawMobile::CanonicalFbFormat(uint32 psm)
 {
 	return (psm == CGSHandler::PSMCT24) ? CGSHandler::PSMCT32 : psm;
+}
+
+uint64 CDrawMobile::RangeToVramMask(uint64 begin, uint64 end)
+{
+	if(end <= begin) return 0;
+	static constexpr uint64 VRAM_LIMIT = CGSHandler::RAMSIZE;
+	if(begin >= VRAM_LIMIT) return 0;
+	uint64 clampedEnd = (end > VRAM_LIMIT) ? VRAM_LIMIT : end;
+	uint32 firstBit = static_cast<uint32>(begin >> 16);
+	uint32 lastBit = static_cast<uint32>((clampedEnd - 1ULL) >> 16);
+	if(firstBit >= 64U) return 0;
+	if(lastBit >= 64U) lastBit = 63U;
+	return (~0ULL >> (63U - (lastBit - firstBit))) << firstBit;
+}
+
+void CDrawMobile::RebuildResidentVramMasks()
+{
+	uint64 cv = 0, cd = 0, dv = 0, dd = 0;
+	for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
+	{
+		const auto& slot = m_residentColors[s];
+		if(slot.valid)
+		{
+			cv |= slot.vramMask;
+			if(slot.dirty) cd |= slot.vramMask;
+		}
+	}
+	for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
+	{
+		const auto& dslot = m_residentDepths[d];
+		if(dslot.valid)
+		{
+			dv |= dslot.vramMask;
+			if(dslot.dirty) dd |= dslot.vramMask;
+		}
+	}
+	m_residentColorValidMask = cv;
+	m_residentColorDirtyMask = cd;
+	m_residentDepthValidMask = dv;
+	m_residentDepthDirtyMask = dd;
 }
 
 void CDrawMobile::SetPipelineCaps(const PIPELINE_CAPS& caps)
@@ -688,11 +745,15 @@ void CDrawMobile::PostFlushFrameCommandBuffer()
 {
 	CDraw::PostFlushFrameCommandBuffer();
 	m_indexBufferCursor = 0;
+	m_chunkDraws = 0;
+	m_chunkPasses = 0;
 }
 
 void CDrawMobile::FlushRenderPass()
 {
 	FlushVertices();
+	bool flushedPass = false;
+	uint32 passDraws = static_cast<uint32>(m_pendingDraws.size());
 	if(!m_pendingDraws.empty())
 	{
 		//Only the area touched by the draws is loaded, rendered and stored: pixels outside of it
@@ -710,10 +771,12 @@ void CDrawMobile::FlushRenderPass()
 		if((clippedX1 > clippedX0) && (clippedY1 > clippedY0))
 		{
 			RecordRenderPass(clippedX0, clippedY0, clippedX1 - clippedX0, clippedY1 - clippedY0);
+			flushedPass = true;
 		}
 		m_pendingDraws.clear();
 		m_pendingSlices.clear();
 	}
+	InvalidateQuadCache();
 	m_passWriteDepth = false;
 	m_passReadDepth = false;
 	m_passHasDepth = false;
@@ -724,6 +787,18 @@ void CDrawMobile::FlushRenderPass()
 	m_renderPassMinY = FLT_MAX;
 	m_renderPassMaxX = -FLT_MAX;
 	m_renderPassMaxY = -FLT_MAX;
+
+	if(flushedPass)
+	{
+		m_chunkPasses++;
+		m_chunkDraws += passDraws;
+		if(((m_chunkDraws >= 1200) || (m_chunkPasses >= 48)) && m_frameCommandBuffer->CanSubmitChunk())
+		{
+			m_frameCommandBuffer->SubmitChunk();
+			m_chunkDraws = 0;
+			m_chunkPasses = 0;
+		}
+	}
 }
 
 bool CDrawMobile::CanLoadClutDuringPass(uint32 clutBufferOffset, uint32 address, uint32 size)
@@ -979,6 +1054,7 @@ void CDrawMobile::FlushColorSlotToMemory(uint32 slotIdx)
 	if((slot.dirtyX1 <= slot.dirtyX0) || (slot.dirtyY1 <= slot.dirtyY0))
 	{
 		slot.dirty = false;
+		RebuildResidentVramMasks();
 		return;
 	}
 
@@ -1034,6 +1110,7 @@ void CDrawMobile::FlushColorSlotToMemory(uint32 slotIdx)
 
 	slot.currentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	slot.dirty = false;
+	RebuildResidentVramMasks();
 	slot.dirtyX0 = slot.dirtyY0 = DRAW_AREA_SIZE;
 	slot.dirtyX1 = slot.dirtyY1 = 0;
 	EmitMemoryStoreBarrier(cmdBuf);
@@ -1105,6 +1182,7 @@ void CDrawMobile::FlushDepthToMemory(uint32 depthSlotIdx)
 	if((dslot.dirtyX1 <= dslot.dirtyX0) || (dslot.dirtyY1 <= dslot.dirtyY0))
 	{
 		dslot.dirty = false;
+		RebuildResidentVramMasks();
 		return;
 	}
 
@@ -1161,6 +1239,7 @@ void CDrawMobile::FlushDepthToMemory(uint32 depthSlotIdx)
 
 	dslot.currentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	dslot.dirty = false;
+	RebuildResidentVramMasks();
 	dslot.dirtyX0 = dslot.dirtyY0 = DRAW_AREA_SIZE;
 	dslot.dirtyX1 = dslot.dirtyY1 = 0;
 	EmitMemoryStoreBarrier(cmdBuf);
@@ -1216,6 +1295,8 @@ uint32 CDrawMobile::AcquireColorSlot(uint32 addr, uint32 width, uint32 psm, int3
 			slot.loadedX1 = newX1;
 			slot.loadedY1 = newY1;
 			slot.gsRange = newRange;
+			slot.vramMask = RangeToVramMask(newRange.first, newRange.second);
+			RebuildResidentVramMasks();
 			if(newY0 < oldY0) LoadColorSlotFromMemory(s, newX0, newY0, newX1, oldY0, true);
 			if(newY1 > oldY1) LoadColorSlotFromMemory(s, newX0, oldY1, newX1, newY1, true);
 			if(newX0 < oldX0) LoadColorSlotFromMemory(s, newX0, oldY0, oldX0, oldY1, true);
@@ -1312,8 +1393,10 @@ uint32 CDrawMobile::AcquireColorSlot(uint32 addr, uint32 width, uint32 psm, int3
 	slot.dirtyX1 = 0;
 	slot.dirtyY1 = 0;
 	slot.gsRange = newRange;
+	slot.vramMask = RangeToVramMask(newRange.first, newRange.second);
 	slot.lastUsedSeq = ++m_residentSeq;
 	slot.valid = true;
+	RebuildResidentVramMasks();
 
 	if(skipColorLoad)
 	{
@@ -1374,6 +1457,8 @@ uint32 CDrawMobile::AcquireDepthSlot(uint32 addr, uint32 width, uint32 psm, int3
 			dslot.loadedX1 = newX1;
 			dslot.loadedY1 = newY1;
 			dslot.gsRange = newRange;
+			dslot.vramMask = RangeToVramMask(newRange.first, newRange.second);
+			RebuildResidentVramMasks();
 			if(newY0 < oldY0) LoadDepthFromMemory(d, newX0, newY0, newX1, oldY0, true);
 			if(newY1 > oldY1) LoadDepthFromMemory(d, newX0, oldY1, newX1, newY1, true);
 			if(newX0 < oldX0) LoadDepthFromMemory(d, newX0, oldY0, oldX0, oldY1, true);
@@ -1468,8 +1553,10 @@ uint32 CDrawMobile::AcquireDepthSlot(uint32 addr, uint32 width, uint32 psm, int3
 	dslot.dirtyX1 = 0;
 	dslot.dirtyY1 = 0;
 	dslot.gsRange = newRange;
+	dslot.vramMask = RangeToVramMask(newRange.first, newRange.second);
 	dslot.lastUsedSeq = ++m_residentSeq;
 	dslot.valid = true;
+	RebuildResidentVramMasks();
 
 	if(skipDepthLoad)
 	{
@@ -1486,21 +1573,29 @@ uint32 CDrawMobile::AcquireDepthSlot(uint32 addr, uint32 width, uint32 psm, int3
 void CDrawMobile::SyncMemoryForRead(uint32 address, uint32 size)
 {
 	if(size == 0) return;
+	uint64 queryMask = RangeToVramMask(address, static_cast<uint64>(address) + size);
+	if((queryMask & (m_residentColorDirtyMask | m_residentDepthDirtyMask)) == 0) return;
 	std::pair<uint64, uint64> range = {address, static_cast<uint64>(address) + size};
-	for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
+	if((queryMask & m_residentColorDirtyMask) != 0)
 	{
-		if(m_residentColors[s].valid && m_residentColors[s].dirty && RangesOverlap(range, m_residentColors[s].gsRange))
+		for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
 		{
-			if(m_statsEnabled) m_stats.resColorStoreSyncR++;
-			FlushColorSlotToMemory(s);
+			if(m_residentColors[s].valid && m_residentColors[s].dirty && RangesOverlap(range, m_residentColors[s].gsRange))
+			{
+				if(m_statsEnabled) m_stats.resColorStoreSyncR++;
+				FlushColorSlotToMemory(s);
+			}
 		}
 	}
-	for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
+	if((queryMask & m_residentDepthDirtyMask) != 0)
 	{
-		if(m_residentDepths[d].valid && m_residentDepths[d].dirty && RangesOverlap(range, m_residentDepths[d].gsRange))
+		for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
 		{
-			if(m_statsEnabled) m_stats.resDepthStoreSyncR++;
-			FlushDepthToMemory(d);
+			if(m_residentDepths[d].valid && m_residentDepths[d].dirty && RangesOverlap(range, m_residentDepths[d].gsRange))
+			{
+				if(m_statsEnabled) m_stats.resDepthStoreSyncR++;
+				FlushDepthToMemory(d);
+			}
 		}
 	}
 }
@@ -1508,33 +1603,45 @@ void CDrawMobile::SyncMemoryForRead(uint32 address, uint32 size)
 void CDrawMobile::SyncMemoryForWrite(uint32 address, uint32 size)
 {
 	if(size == 0) return;
+	uint64 queryMask = RangeToVramMask(address, static_cast<uint64>(address) + size);
+	if((queryMask & (m_residentColorValidMask | m_residentDepthValidMask)) == 0) return;
 	std::pair<uint64, uint64> range = {address, static_cast<uint64>(address) + size};
-	for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
+	bool changed = false;
+	if((queryMask & m_residentColorValidMask) != 0)
 	{
-		if(m_residentColors[s].valid && RangesOverlap(range, m_residentColors[s].gsRange))
+		for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
 		{
-			if(m_residentColors[s].dirty)
+			if(m_residentColors[s].valid && RangesOverlap(range, m_residentColors[s].gsRange))
 			{
-				if(m_statsEnabled) m_stats.resColorStoreSyncW++;
-				FlushColorSlotToMemory(s);
+				if(m_residentColors[s].dirty)
+				{
+					if(m_statsEnabled) m_stats.resColorStoreSyncW++;
+					FlushColorSlotToMemory(s);
+				}
+				m_residentColors[s].valid = false;
+				m_residentColors[s].dirty = false;
+				changed = true;
 			}
-			m_residentColors[s].valid = false;
-			m_residentColors[s].dirty = false;
 		}
 	}
-	for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
+	if((queryMask & m_residentDepthValidMask) != 0)
 	{
-		if(m_residentDepths[d].valid && RangesOverlap(range, m_residentDepths[d].gsRange))
+		for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
 		{
-			if(m_residentDepths[d].dirty)
+			if(m_residentDepths[d].valid && RangesOverlap(range, m_residentDepths[d].gsRange))
 			{
-				if(m_statsEnabled) m_stats.resDepthStoreSyncW++;
-				FlushDepthToMemory(d);
+				if(m_residentDepths[d].dirty)
+				{
+					if(m_statsEnabled) m_stats.resDepthStoreSyncW++;
+					FlushDepthToMemory(d);
+				}
+				m_residentDepths[d].valid = false;
+				m_residentDepths[d].dirty = false;
+				changed = true;
 			}
-			m_residentDepths[d].valid = false;
-			m_residentDepths[d].dirty = false;
 		}
 	}
+	if(changed) RebuildResidentVramMasks();
 }
 
 void CDrawMobile::FlushDirtyColorSlots()
@@ -1570,6 +1677,7 @@ void CDrawMobile::FlushAllResidentMemory()
 		m_residentDepths[d].valid = false;
 		m_residentDepths[d].dirty = false;
 	}
+	RebuildResidentVramMasks();
 }
 
 void CDrawMobile::InvalidateAllResidentMemory()
@@ -1585,6 +1693,7 @@ void CDrawMobile::InvalidateAllResidentMemory()
 		m_residentDepths[d].valid = false;
 		m_residentDepths[d].dirty = false;
 	}
+	RebuildResidentVramMasks();
 }
 
 void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
@@ -1599,27 +1708,8 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 	auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
 
 	//Ensure any dirty resident FB/depth overlapping textures sampled in this pass is flushed to memoryBuffer first.
-	bool anyDirtySlot = false;
-	for(uint32 s = 0; s < RESIDENT_COLOR_SLOTS; s++)
-	{
-		if(m_residentColors[s].valid && m_residentColors[s].dirty)
-		{
-			anyDirtySlot = true;
-			break;
-		}
-	}
-	if(!anyDirtySlot)
-	{
-		for(uint32 d = 0; d < RESIDENT_DEPTH_SLOTS; d++)
-		{
-			if(m_residentDepths[d].valid && m_residentDepths[d].dirty)
-			{
-				anyDirtySlot = true;
-				break;
-			}
-		}
-	}
-	if(anyDirtySlot)
+	uint64 anyDirtyMask = m_residentColorDirtyMask | m_residentDepthDirtyMask;
+	if(anyDirtyMask != 0)
 	{
 		std::pair<uint64, uint64> lastTexRange = {0, 0};
 		for(const auto& draw : m_pendingDraws)
@@ -1627,10 +1717,14 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 			if(!draw.hasTexture) continue;
 			if(draw.texRange.second > draw.texRange.first && draw.texRange != lastTexRange)
 			{
-				SyncMemoryForRead(static_cast<uint32>(draw.texRange.first), static_cast<uint32>(draw.texRange.second - draw.texRange.first));
+				if((RangeToVramMask(draw.texRange.first, draw.texRange.second) & anyDirtyMask) != 0)
+				{
+					SyncMemoryForRead(static_cast<uint32>(draw.texRange.first), static_cast<uint32>(draw.texRange.second - draw.texRange.first));
+					anyDirtyMask = m_residentColorDirtyMask | m_residentDepthDirtyMask;
+				}
 				lastTexRange = draw.texRange;
 			}
-			if(draw.hasMipParams && (draw.mipParamsIndex < MAX_MIPPARAMS_COUNT))
+			if(draw.hasMipParams && (draw.mipParamsIndex < MAX_MIPPARAMS_COUNT) && (anyDirtyMask != 0))
 			{
 				const auto& mipParams = m_mipParamsCpuCache[draw.mipParamsIndex];
 				uint32 mipHeight = draw.pushConstants.texHeight;
@@ -1638,16 +1732,17 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 				{
 					mipHeight = std::max<uint32>(mipHeight >> 1, 1);
 					auto mipRange = GetBufferRange(mipParams.mipBufs[level - 1].first, mipParams.mipBufs[level - 1].second, draw.textureFormat, mipHeight);
-					if(mipRange.second > mipRange.first)
+					if((mipRange.second > mipRange.first) && ((RangeToVramMask(mipRange.first, mipRange.second) & anyDirtyMask) != 0))
 					{
 						SyncMemoryForRead(static_cast<uint32>(mipRange.first), static_cast<uint32>(mipRange.second - mipRange.first));
+						anyDirtyMask = m_residentColorDirtyMask | m_residentDepthDirtyMask;
 					}
 				}
 			}
 		}
 	}
 
-	//Detect opaque axis-aligned quad at draw 0 covering the full pass area so cold slots can skip Load.
+	//Detect opaque axis-aligned quad at draw 0 covering the full pass area using cached CPU coordinates (avoids WC-BAR readback).
 	bool skipColorLoad = false;
 	bool skipDepthLoad = false;
 	if(!m_pendingDraws.empty())
@@ -1663,44 +1758,13 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 		   !d0.readsColor && !d0.readsDepth &&
 		   (d0.drawPipelineCaps.scanMask == 0) &&
 		   !d0.drawPipelineCaps.maskColor &&
-		   (fullColor || fullDepth))
+		   (fullColor || fullDepth) &&
+		   m_draw0QuadCache.valid && (m_draw0QuadCache.vertexStart == d0.vertexStart) &&
+		   (m_draw0QuadCache.rx0 <= static_cast<float>(x)) && (m_draw0QuadCache.ry0 <= static_cast<float>(y)) &&
+		   (m_draw0QuadCache.rx1 >= static_cast<float>(x + width)) && (m_draw0QuadCache.ry1 >= static_cast<float>(y + height)))
 		{
-			const PRIM_VERTEX* v = frame.vertexBufferPtr + d0.vertexStart;
-			float rx0 = v[0].x, rx1 = v[0].x, ry0 = v[0].y, ry1 = v[0].y;
-			for(uint32 i = 1; i < 6; i++)
-			{
-				if(v[i].x < rx0) rx0 = v[i].x;
-				if(v[i].x > rx1) rx1 = v[i].x;
-				if(v[i].y < ry0) ry0 = v[i].y;
-				if(v[i].y > ry1) ry1 = v[i].y;
-			}
-			if((rx0 <= static_cast<float>(x)) && (ry0 <= static_cast<float>(y)) &&
-			   (rx1 >= static_cast<float>(x + width)) && (ry1 >= static_cast<float>(y + height)))
-			{
-				bool allCorners = true;
-				uint32 cornerMask = 0;
-				for(uint32 i = 0; i < 6; i++)
-				{
-					bool isX0 = (v[i].x == rx0), isX1 = (v[i].x == rx1);
-					bool isY0 = (v[i].y == ry0), isY1 = (v[i].y == ry1);
-					if(!(isX0 || isX1) || !(isY0 || isY1))
-					{
-						allCorners = false;
-						break;
-					}
-					cornerMask |= 1u << ((isX1 ? 1u : 0u) | (isY1 ? 2u : 0u));
-				}
-				auto triArea2 = [](const PRIM_VERTEX& a, const PRIM_VERTEX& b, const PRIM_VERTEX& c) {
-					return std::fabs((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
-				};
-				float rectArea2 = 2.0f * (rx1 - rx0) * (ry1 - ry0);
-				float sumArea2 = triArea2(v[0], v[1], v[2]) + triArea2(v[3], v[4], v[5]);
-				if(allCorners && (cornerMask == 0xF) && (std::fabs(sumArea2 - rectArea2) <= 0.5f))
-				{
-					skipColorLoad = fullColor;
-					skipDepthLoad = fullDepth;
-				}
-			}
+			skipColorLoad = fullColor;
+			skipDepthLoad = fullDepth;
 		}
 	}
 
@@ -1770,7 +1834,26 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 
 	//State that did not change since the previous draw is not recorded again: mobile drivers
 	//spend more CPU time per command than desktop ones.
+	DrainReadyPipelines(6000000ULL);
 	auto& drawCache = m_drawPipelineCaches[passMode];
+	if(!m_psoWorkers.empty() && (m_pendingDraws.size() >= 2))
+	{
+		bool skippedFirstMiss = false;
+		for(const auto& draw : m_pendingDraws)
+		{
+			if(drawCache.TryGetPipeline(draw.drawPipelineCaps) == nullptr)
+			{
+				if(!skippedFirstMiss)
+				{
+					skippedFirstMiss = true;
+				}
+				else
+				{
+					EnqueuePsoJob(draw.drawPipelineCaps, passMode, true);
+				}
+			}
+		}
+	}
 	const PENDING_DRAW* prevDraw = nullptr;
 	const PIPELINE* prevPipeline = nullptr;
 	VkDescriptorSet prevDescSet = VK_NULL_HANDLE;
@@ -1839,7 +1922,17 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 			drawPipeline = drawCache.TryGetPipeline(draw.drawPipelineCaps);
 			if(!drawPipeline)
 			{
-				drawPipeline = drawCache.RegisterPipeline(draw.drawPipelineCaps, CreateDrawPipeline(draw.drawPipelineCaps, passMode));
+				DrainReadyPipelines(6000000ULL);
+				drawPipeline = drawCache.TryGetPipeline(draw.drawPipelineCaps);
+			}
+			if(!drawPipeline)
+			{
+				auto compiled = CreateDrawPipeline(draw.drawPipelineCaps, passMode);
+				if(!drawCache.TryRegisterPipeline(draw.drawPipelineCaps, compiled))
+				{
+					drawCache.DestroyPipeline(compiled);
+				}
+				drawPipeline = drawCache.TryGetPipeline(draw.drawPipelineCaps);
 			}
 			pipeEntry.caps = drawCapsKey;
 			pipeEntry.passMode = passMode;
@@ -2010,6 +2103,7 @@ void CDrawMobile::RecordRenderPass(int32 x, int32 y, int32 width, int32 height)
 		colorSlot.valid = false;
 		m_residentDepths[depthSlotIdx].valid = false;
 	}
+	RebuildResidentVramMasks();
 }
 
 VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descriptorSetLayout, const DESCRIPTORSET_CAPS& caps)
@@ -2068,7 +2162,8 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 		descriptorInputDepthImageInfo.imageLayout = caps.inputLayoutGeneral ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 		descriptorInputDepthImageInfo.imageView = m_residentDepths[caps.depthSlot].imageView;
 
-		std::vector<VkWriteDescriptorSet> writes;
+		VkWriteDescriptorSet writes[10];
+		uint32 writeCount = 0;
 
 		{
 			auto writeSet = Framework::Vulkan::WriteDescriptorSet();
@@ -2077,7 +2172,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			writeSet.pBufferInfo = &descriptorMemoryBufferInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
 		{
@@ -2087,7 +2182,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			writeSet.pImageInfo = &descriptorFbSwizzleTableImageInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
 		{
@@ -2097,7 +2192,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			writeSet.pImageInfo = &descriptorDepthSwizzleTableImageInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
 		if(caps.hasTexture)
@@ -2109,7 +2204,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 				writeSet.descriptorCount = 1;
 				writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 				writeSet.pImageInfo = &descriptorTexSwizzleTableImageInfo;
-				writes.push_back(writeSet);
+				writes[writeCount++] = writeSet;
 			}
 
 			if(CGsPixelFormats::IsPsmIDTEX(caps.textureFormat))
@@ -2120,7 +2215,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 				writeSet.descriptorCount = 1;
 				writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 				writeSet.pBufferInfo = &descriptorClutBufferInfo;
-				writes.push_back(writeSet);
+				writes[writeCount++] = writeSet;
 			}
 
 			if(caps.textureUseDynamicMipLOD)
@@ -2131,7 +2226,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 				writeSet.descriptorCount = 1;
 				writeSet.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 				writeSet.pBufferInfo = &descriptorMipParamsUniformInfo;
-				writes.push_back(writeSet);
+				writes[writeCount++] = writeSet;
 			}
 		}
 
@@ -2142,7 +2237,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 			writeSet.pImageInfo = &descriptorInputColorImageInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
 		{
@@ -2152,7 +2247,7 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 			writeSet.pImageInfo = &descriptorInputDepthImageInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
 		if(!caps.hasTexture && m_context->has16BitStorage)
@@ -2163,10 +2258,11 @@ VkDescriptorSet CDrawMobile::PrepareDescriptorSet(VkDescriptorSetLayout descript
 			writeSet.descriptorCount = 1;
 			writeSet.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 			writeSet.pBufferInfo = &descriptorMemoryBufferInfo;
-			writes.push_back(writeSet);
+			writes[writeCount++] = writeSet;
 		}
 
-		m_context->device.vkUpdateDescriptorSets(m_context->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+		assert(writeCount <= 10U);
+		m_context->device.vkUpdateDescriptorSets(m_context->device, writeCount, writes, 0, nullptr);
 	}
 
 	m_descriptorSetCache.insert(std::make_pair(caps, descriptorSet));
@@ -2898,14 +2994,15 @@ void CDrawMobile::CreateSharedLayouts()
 		bool hasDynMip = (idx & 4) != 0;
 		if(!hasTexture && (isIdtex || hasDynMip)) continue;
 
-		std::vector<VkDescriptorSetLayoutBinding> setLayoutBindings;
+		VkDescriptorSetLayoutBinding setLayoutBindings[10];
+		uint32 bindingCount = 0;
 		auto addBinding = [&](uint32 binding, VkDescriptorType type) {
 			VkDescriptorSetLayoutBinding b = {};
 			b.binding = binding;
 			b.descriptorType = type;
 			b.descriptorCount = 1;
 			b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-			setLayoutBindings.push_back(b);
+			setLayoutBindings[bindingCount++] = b;
 		};
 
 		addBinding(DESCRIPTOR_LOCATION_BUFFER_MEMORY, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -2924,9 +3021,10 @@ void CDrawMobile::CreateSharedLayouts()
 			addBinding(DESCRIPTOR_LOCATION_BUFFER_MEMORY_16BIT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
 		}
 
+		assert(bindingCount <= 10U);
 		auto setLayoutCreateInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
-		setLayoutCreateInfo.bindingCount = static_cast<uint32>(setLayoutBindings.size());
-		setLayoutCreateInfo.pBindings = setLayoutBindings.data();
+		setLayoutCreateInfo.bindingCount = bindingCount;
+		setLayoutCreateInfo.pBindings = setLayoutBindings;
 		auto result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &setLayoutCreateInfo, nullptr, &m_drawLayouts[idx].descriptorSetLayout);
 		CHECKVULKANERROR(result);
 
@@ -2946,12 +3044,11 @@ void CDrawMobile::CreateSharedLayouts()
 	m_loadStoreLayout = m_drawLayouts[0];
 }
 
-PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passMode)
+PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passMode, VkPipelineCache pipelineCacheOverride)
 {
 	PIPELINE drawPipeline;
 	drawPipeline.ownsLayouts = false;
 
-	auto vertexShader = CreateVertexShader(caps);
 	auto fragmentShader = CreateDrawFragmentShader(caps, passMode);
 
 	auto result = VK_SUCCESS;
@@ -2976,47 +3073,22 @@ PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passM
 		break;
 	}
 
-	std::vector<VkVertexInputAttributeDescription> vertexAttributes;
-
-	{
-		VkVertexInputAttributeDescription vertexAttributeDesc = {};
-		vertexAttributeDesc.format = VK_FORMAT_R32G32_SFLOAT;
-		vertexAttributeDesc.offset = offsetof(PRIM_VERTEX, x);
-		vertexAttributeDesc.location = VERTEX_ATTRIB_LOCATION_POSITION;
-		vertexAttributes.push_back(vertexAttributeDesc);
-	}
-
-	{
-		VkVertexInputAttributeDescription vertexAttributeDesc = {};
-		vertexAttributeDesc.format = VK_FORMAT_R32_UINT;
-		vertexAttributeDesc.offset = offsetof(PRIM_VERTEX, z);
-		vertexAttributeDesc.location = VERTEX_ATTRIB_LOCATION_DEPTH;
-		vertexAttributes.push_back(vertexAttributeDesc);
-	}
-
-	{
-		VkVertexInputAttributeDescription vertexAttributeDesc = {};
-		vertexAttributeDesc.format = VK_FORMAT_R8G8B8A8_UNORM;
-		vertexAttributeDesc.offset = offsetof(PRIM_VERTEX, color);
-		vertexAttributeDesc.location = VERTEX_ATTRIB_LOCATION_COLOR;
-		vertexAttributes.push_back(vertexAttributeDesc);
-	}
-
-	{
-		VkVertexInputAttributeDescription vertexAttributeDesc = {};
-		vertexAttributeDesc.format = VK_FORMAT_R32G32B32_SFLOAT;
-		vertexAttributeDesc.offset = offsetof(PRIM_VERTEX, s);
-		vertexAttributeDesc.location = VERTEX_ATTRIB_LOCATION_TEXCOORD;
-		vertexAttributes.push_back(vertexAttributeDesc);
-	}
-
-	{
-		VkVertexInputAttributeDescription vertexAttributeDesc = {};
-		vertexAttributeDesc.format = VK_FORMAT_R32_SFLOAT;
-		vertexAttributeDesc.offset = offsetof(PRIM_VERTEX, f);
-		vertexAttributeDesc.location = VERTEX_ATTRIB_LOCATION_FOG;
-		vertexAttributes.push_back(vertexAttributeDesc);
-	}
+	VkVertexInputAttributeDescription vertexAttributes[5] = {};
+	vertexAttributes[0].format = VK_FORMAT_R32G32_SFLOAT;
+	vertexAttributes[0].offset = offsetof(PRIM_VERTEX, x);
+	vertexAttributes[0].location = VERTEX_ATTRIB_LOCATION_POSITION;
+	vertexAttributes[1].format = VK_FORMAT_R32_UINT;
+	vertexAttributes[1].offset = offsetof(PRIM_VERTEX, z);
+	vertexAttributes[1].location = VERTEX_ATTRIB_LOCATION_DEPTH;
+	vertexAttributes[2].format = VK_FORMAT_R8G8B8A8_UNORM;
+	vertexAttributes[2].offset = offsetof(PRIM_VERTEX, color);
+	vertexAttributes[2].location = VERTEX_ATTRIB_LOCATION_COLOR;
+	vertexAttributes[3].format = VK_FORMAT_R32G32B32_SFLOAT;
+	vertexAttributes[3].offset = offsetof(PRIM_VERTEX, s);
+	vertexAttributes[3].location = VERTEX_ATTRIB_LOCATION_TEXCOORD;
+	vertexAttributes[4].format = VK_FORMAT_R32_SFLOAT;
+	vertexAttributes[4].offset = offsetof(PRIM_VERTEX, f);
+	vertexAttributes[4].location = VERTEX_ATTRIB_LOCATION_FOG;
 
 	VkVertexInputBindingDescription binding = {};
 	binding.stride = sizeof(PRIM_VERTEX);
@@ -3025,8 +3097,8 @@ PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passM
 	auto vertexInputInfo = Framework::Vulkan::PipelineVertexInputStateCreateInfo();
 	vertexInputInfo.vertexBindingDescriptionCount = 1;
 	vertexInputInfo.pVertexBindingDescriptions = &binding;
-	vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32>(vertexAttributes.size());
-	vertexInputInfo.pVertexAttributeDescriptions = vertexAttributes.data();
+	vertexInputInfo.vertexAttributeDescriptionCount = 5;
+	vertexInputInfo.pVertexAttributeDescriptions = vertexAttributes;
 
 	auto rasterStateInfo = Framework::Vulkan::PipelineRasterizationStateCreateInfo();
 	rasterStateInfo.polygonMode = VK_POLYGON_MODE_FILL;
@@ -3095,8 +3167,9 @@ PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passM
 	        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
 	    };
 
+	uint32 vsIdx = (caps.primitiveType < 3) ? caps.primitiveType : 0U;
 	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	shaderStages[0].module = vertexShader;
+	shaderStages[0].module = m_drawVertexShaders[vsIdx];
 	shaderStages[0].pName = "main";
 	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	shaderStages[1].module = fragmentShader;
@@ -3117,10 +3190,172 @@ PIPELINE CDrawMobile::CreateDrawPipeline(const PIPELINE_CAPS& caps, uint32 passM
 	pipelineCreateInfo.renderPass = m_renderPasses[passMode];
 	pipelineCreateInfo.layout = drawPipeline.pipelineLayout;
 
-	result = m_context->device.vkCreateGraphicsPipelines(m_context->device, m_context->pipelineCache, 1, &pipelineCreateInfo, nullptr, &drawPipeline.pipeline);
+	VkPipelineCache cacheToUse = (pipelineCacheOverride != VK_NULL_HANDLE) ? pipelineCacheOverride : m_context->pipelineCache;
+	result = m_context->device.vkCreateGraphicsPipelines(m_context->device, cacheToUse, 1, &pipelineCreateInfo, nullptr, &drawPipeline.pipeline);
 	CHECKVULKANERROR(result);
 
 	return drawPipeline;
+}
+
+void CDrawMobile::StartPsoWorkers()
+{
+	uint32 numWorkers = std::clamp<uint32>(std::thread::hardware_concurrency() / 2U, 2U, 3U);
+	m_psoWorkerCaches.assign(numWorkers, VK_NULL_HANDLE);
+	for(uint32 i = 0; i < numWorkers; i++)
+	{
+		auto cacheInfo = Framework::Vulkan::PipelineCacheCreateInfo();
+		cacheInfo.initialDataSize = m_context->initialPipelineCacheData.size();
+		cacheInfo.pInitialData = m_context->initialPipelineCacheData.empty() ? nullptr : m_context->initialPipelineCacheData.data();
+		if(m_context->device.vkCreatePipelineCache(m_context->device, &cacheInfo, nullptr, &m_psoWorkerCaches[i]) != VK_SUCCESS)
+		{
+			m_psoWorkerCaches[i] = VK_NULL_HANDLE;
+		}
+		m_psoWorkers.emplace_back([this, i]() { PsoWorkerProc(i); });
+	}
+}
+
+void CDrawMobile::StopPsoWorkers()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_psoQueueMutex);
+		m_psoStop = true;
+	}
+	m_psoQueueCond.notify_all();
+	for(auto& t : m_psoWorkers)
+	{
+		if(t.joinable()) t.join();
+	}
+	m_psoWorkers.clear();
+
+	std::vector<VkPipelineCache> validCaches;
+	for(VkPipelineCache c : m_psoWorkerCaches)
+	{
+		if(c != VK_NULL_HANDLE) validCaches.push_back(c);
+	}
+	if(!validCaches.empty() && (m_context->pipelineCache != VK_NULL_HANDLE) && m_context->instance)
+	{
+		auto mergePipelineCaches = reinterpret_cast<PFN_vkMergePipelineCaches>(
+		    m_context->instance->vkGetDeviceProcAddr(m_context->device, "vkMergePipelineCaches"));
+		if(mergePipelineCaches)
+		{
+			mergePipelineCaches(m_context->device, m_context->pipelineCache,
+			                    static_cast<uint32>(validCaches.size()), validCaches.data());
+		}
+	}
+	for(VkPipelineCache c : validCaches)
+	{
+		m_context->device.vkDestroyPipelineCache(m_context->device, c, nullptr);
+	}
+	m_psoWorkerCaches.clear();
+
+	std::lock_guard<std::mutex> doneLock(m_psoDoneMutex);
+	for(const auto& r : m_psoCompleted)
+	{
+		uint32 pm = (r.passMode < PASS_MODE_COUNT) ? r.passMode : 0U;
+		m_drawPipelineCaches[pm].DestroyPipeline(r.pipeline);
+	}
+	m_psoCompleted.clear();
+}
+
+void CDrawMobile::PsoWorkerProc(uint32 workerIndex)
+{
+	ThreadAffinity::ApplyCurrentThread(ThreadAffinity::Role::BigWorker);
+	VkPipelineCache localCache = m_psoWorkerCaches[workerIndex];
+	while(true)
+	{
+		PSO_JOB job;
+		{
+			std::unique_lock<std::mutex> lock(m_psoQueueMutex);
+			m_psoQueueCond.wait(lock, [this]() { return m_psoStop || !m_psoQueue.empty(); });
+			if(m_psoStop) break;
+			job = m_psoQueue.front();
+			m_psoQueue.pop_front();
+		}
+		if(job.passMode >= PASS_MODE_COUNT) continue;
+		PIPELINE compiled = CreateDrawPipeline(job.caps, job.passMode, localCache);
+		{
+			std::lock_guard<std::mutex> doneLock(m_psoDoneMutex);
+			m_psoCompleted.push_back({static_cast<PipelineCapsInt>(job.caps), job.passMode, compiled});
+		}
+	}
+}
+
+void CDrawMobile::EnqueuePsoJob(const PIPELINE_CAPS& caps, uint32 passMode, bool highPriority)
+{
+	if(m_psoWorkers.empty() || (passMode >= PASS_MODE_COUNT)) return;
+	PSO_KEY key{static_cast<PipelineCapsInt>(caps), passMode};
+	{
+		std::lock_guard<std::mutex> lock(m_psoQueueMutex);
+		if(m_psoStop || !m_psoQueuedKeys.insert(key).second) return;
+		if(highPriority)
+		{
+			m_psoQueue.push_front({caps, passMode});
+		}
+		else
+		{
+			m_psoQueue.push_back({caps, passMode});
+		}
+	}
+	m_psoQueueCond.notify_one();
+}
+
+void CDrawMobile::DrainReadyPipelines(uint64 budgetNs)
+{
+	std::vector<PSO_RESULT> batch;
+	{
+		std::lock_guard<std::mutex> doneLock(m_psoDoneMutex);
+		if(m_psoCompleted.empty()) return;
+		batch.swap(m_psoCompleted);
+	}
+	auto t0 = std::chrono::steady_clock::now();
+	size_t idx = 0;
+	for(; idx < batch.size(); idx++)
+	{
+		const auto& r = batch[idx];
+		if(r.passMode < PASS_MODE_COUNT)
+		{
+			auto& cache = m_drawPipelineCaches[r.passMode];
+			if(!cache.TryRegisterPipeline(r.caps, r.pipeline))
+			{
+				cache.DestroyPipeline(r.pipeline);
+			}
+		}
+		if(((idx & 3U) == 3U) && (budgetNs != 0))
+		{
+			uint64 elapsed = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                         std::chrono::steady_clock::now() - t0)
+			                                         .count());
+			if(elapsed >= budgetNs)
+			{
+				idx++;
+				break;
+			}
+		}
+	}
+	if(idx < batch.size())
+	{
+		std::lock_guard<std::mutex> doneLock(m_psoDoneMutex);
+		m_psoCompleted.insert(m_psoCompleted.end(), batch.begin() + static_cast<ptrdiff_t>(idx), batch.end());
+	}
+}
+
+void CDrawMobile::EnqueueWarmupPipelines()
+{
+	auto keys = m_context->GetSpirvCacheKeys();
+	for(const auto& k : keys)
+	{
+		if(k.kind != 1U) continue;
+		PIPELINE_CAPS caps;
+		caps <<= k.caps;
+		if(caps.primitiveType > PIPELINE_PRIMITIVE_POINT) continue;
+		auto hwBlend = GetHardwareBlendConfig(caps, m_context->hasDualSrcBlend);
+		bool writesFragDepth = WritesFragDepth(caps);
+		bool useSw = UsesSoftwareColorRead(caps, hwBlend) || writesFragDepth;
+		bool hasDepth = (caps.depthTestFunction != CGSHandler::DEPTH_TEST_ALWAYS) || (caps.writeDepth != 0);
+		uint32 passMode = useSw ? (hasDepth ? PASS_MODE_FEEDBACK_DEPTH : PASS_MODE_FEEDBACK_NO_DEPTH)
+		                        : (hasDepth ? PASS_MODE_DEPTH : PASS_MODE_NO_DEPTH);
+		EnqueuePsoJob(caps, passMode);
+	}
 }
 
 Framework::Vulkan::CShaderModule CDrawMobile::CreateDrawFragmentShader(const PIPELINE_CAPS& caps, uint32 /*passMode*/)

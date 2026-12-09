@@ -8,6 +8,9 @@
 #include "../states/RegisterStateFile.h"
 #include "../FrameDump.h"
 #include "../ee/INTC.h"
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 #include "GSHandler.h"
 #include "GsPixelFormats.h"
 #include "string_format.h"
@@ -103,6 +106,9 @@ CGSHandler::CGSHandler(bool gsThreaded)
 	m_transferReadHandlers[PSMZ24] = &CGSHandler::TransferReadHandler24<CGsPixelFormats::STORAGEPSMZ32>;
 	m_transferReadHandlers[PSMZ16S] = &CGSHandler::TransferReadHandlerGeneric<CGsPixelFormats::STORAGEPSMZ16S>;
 
+	m_gsRing = new GS_RING_ENTRY[GS_RING_SIZE];
+	m_mailBox.SetWakeCallback([this]() { WakeGsWorker(); });
+
 	ResetBase();
 
 	if(m_gsThreaded)
@@ -119,6 +125,8 @@ CGSHandler::~CGSHandler()
 		SendGSCall([this]() { m_threadDone = true; });
 		m_thread.join();
 	}
+	m_mailBox.SetWakeCallback({});
+	delete[] m_gsRing;
 	delete[] m_pRAM;
 	delete[] m_pCLUT;
 	for(int i = 0; i < MAX_INFLIGHT_FRAMES; i++)
@@ -147,6 +155,10 @@ void CGSHandler::SetIntc(CINTC* intc)
 
 void CGSHandler::Reset()
 {
+	if(m_gsThreaded && (m_gsRingWritePos.load(std::memory_order_relaxed) != m_gsRingReadPos.load(std::memory_order_acquire)))
+	{
+		SendGSCall([]() {}, true);
+	}
 	ResetBase();
 	SendGSCall(std::bind(&CGSHandler::ResetImpl, this), true);
 }
@@ -313,7 +325,7 @@ void CGSHandler::LoadState(Framework::CZipArchiveReader& archive)
 		m_nCBP1 = registerFile.GetRegister32(STATE_REG_CBP1);
 	}
 
-	SendGSCall([&]() { WriteBackMemoryCache(); });
+	SendGSCall([&]() { WriteBackMemoryCache(); }, true);
 }
 
 void CGSHandler::Copy(CGSHandler* source)
@@ -340,7 +352,7 @@ void CGSHandler::Copy(CGSHandler* source)
 		m_nCBP1 = source->m_nCBP1;
 	}
 
-	SendGSCall([&]() { WriteBackMemoryCache(); });
+	SendGSCall([&]() { WriteBackMemoryCache(); }, true);
 }
 
 void CGSHandler::TriggerFrameDump(const FrameDumpCallback& frameDumpCallback)
@@ -385,7 +397,7 @@ void CGSHandler::InitFromFrameDump(CFrameDump* frameDump)
 	memcpy(GetRegisters(), frameDump->GetInitialGsRegisters(), CGSHandler::REGISTER_MAX * sizeof(uint64));
 	SetSMODE2(frameDump->GetInitialSMODE2());
 
-	SendGSCall([&]() { WriteBackMemoryCache(); });
+	SendGSCall([&]() { WriteBackMemoryCache(); }, true);
 }
 
 bool CGSHandler::GetDrawEnabled() const
@@ -562,8 +574,25 @@ void CGSHandler::Release()
 void CGSHandler::Finish(bool forceWait)
 {
 	FlushWriteBuffer();
-	SendGSCall(std::bind(&CGSHandler::MarkNewFrame, this));
 	++m_framesInFlight;
+	if(m_gsThreaded)
+	{
+		GS_RING_ENTRY entry;
+		entry.cmd = GS_CMD_FRAME_DONE;
+		EnqueueGsRing(entry);
+		if(forceWait)
+		{
+			SendGSCall([]() {}, true, true);
+		}
+		else if(m_framesInFlight.load(std::memory_order_acquire) >= MAX_INFLIGHT_FRAMES)
+		{
+			std::unique_lock lk(m_frameDoneMutex);
+			m_frameDoneCond.wait(lk, [this]() { return m_framesInFlight.load(std::memory_order_acquire) < MAX_INFLIGHT_FRAMES; });
+		}
+		return;
+	}
+
+	SendGSCall(std::bind(&CGSHandler::MarkNewFrame, this));
 	if(forceWait)
 	{
 		SendGSCall(
@@ -608,6 +637,15 @@ void CGSHandler::Flip(uint32 flags)
 		//Each field shows a half-height picture; the odd one goes half a field line (one display line) higher.
 		//Measured on paused Colin McRae Rally 3 and Gran Turismo 4 screenshots.
 		displayInfo.oddFieldOffset = 0.5f;
+	}
+	if(m_gsThreaded && !waitForCompletion)
+	{
+		GS_RING_ENTRY entry;
+		entry.cmd = GS_CMD_FLIP;
+		entry.arg0 = force ? 1U : 0U;
+		entry.disp = displayInfo;
+		EnqueueGsRing(entry);
+		return;
 	}
 	SendGSCall(
 	    [this, displayInfo, force]() {
@@ -681,17 +719,6 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
 	m_transferCount++;
 #endif
 
-	struct alignas(16) IMAGE_PACKET_HEADER
-	{
-		const RegisterWrite* bufferStart;
-		const RegisterWrite* bufferEnd;
-		uint32 length;
-		uint32 heapAllocated;
-	};
-	static_assert(sizeof(IMAGE_PACKET_HEADER) == 32, "IMAGE_PACKET_HEADER must be 32 bytes.");
-
-	//Allocate 0x10 more bytes to allow transfer handlers
-	//to read beyond the actual length of the buffer (ie.: PSMCT24)
 	uint32 allocSize = (static_cast<uint32>(sizeof(IMAGE_PACKET_HEADER)) + length + 0x10 + 0xF) & ~0xFU;
 	uint8* rawBuf = nullptr;
 	bool heapAllocated = false;
@@ -713,6 +740,15 @@ void CGSHandler::FeedImageData(const void* data, uint32 length)
 	uint8* imageData = rawBuf + sizeof(IMAGE_PACKET_HEADER);
 	memcpy(imageData, data, length);
 	memset(imageData + length, 0, 0x10);
+
+	if(m_gsThreaded)
+	{
+		GS_RING_ENTRY entry;
+		entry.cmd = GS_CMD_IMAGE_DATA;
+		entry.pkt = pkt;
+		EnqueueGsRing(entry);
+		return;
+	}
 
 	//Keep lambda capture at 16 bytes so std::function uses small-buffer optimization without heap alloc.
 	SendGSCall(
@@ -831,14 +867,24 @@ void CGSHandler::SubmitWriteBuffer()
 	                (static_cast<uint64>(m_writeBufferSubmitIndex) << 30) |
 	                static_cast<uint64>(m_writeBufferSize - m_writeBufferSubmitIndex);
 
-	SendGSCall(
-	    [this, packed]() {
-		    uint32 bufIdx = static_cast<uint32>(packed >> 60);
-		    uint32 startIdx = static_cast<uint32>((packed >> 30) & 0x3FFFFFFFU);
-		    uint32 count = static_cast<uint32>(packed & 0x3FFFFFFFU);
-		    const RegisterWrite* bufferStart = m_writeBuffers[bufIdx] + startIdx;
-		    SubmitWriteBufferImpl(bufferStart, bufferStart + count);
-	    });
+	if(m_gsThreaded)
+	{
+		GS_RING_ENTRY entry;
+		entry.cmd = GS_CMD_WRITE_BUF;
+		entry.packed = packed;
+		EnqueueGsRing(entry);
+	}
+	else
+	{
+		SendGSCall(
+		    [this, packed]() {
+			    uint32 bufIdx = static_cast<uint32>(packed >> 60);
+			    uint32 startIdx = static_cast<uint32>((packed >> 30) & 0x3FFFFFFFU);
+			    uint32 count = static_cast<uint32>(packed & 0x3FFFFFFFU);
+			    const RegisterWrite* bufferStart = m_writeBuffers[bufIdx] + startIdx;
+			    SubmitWriteBufferImpl(bufferStart, bufferStart + count);
+		    });
+	}
 
 	m_writeBufferSubmitIndex = m_writeBufferSize;
 }
@@ -2286,13 +2332,188 @@ void CGSHandler::WriteToDelayedRegister(uint32 address, uint32 value, DELAYED_RE
 	}
 }
 
+namespace
+{
+	static inline void GsCpuPause()
+	{
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+		_mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+		__builtin_ia32_pause();
+#elif defined(__aarch64__)
+		asm volatile("yield" ::: "memory");
+#else
+		std::this_thread::yield();
+#endif
+	}
+}
+
+void CGSHandler::WakeGsWorker()
+{
+	if(m_gsWorkerSleeping.load(std::memory_order_seq_cst))
+	{
+		std::lock_guard lk(m_gsWakeMutex);
+		m_gsWakeCond.notify_one();
+	}
+}
+
+void CGSHandler::EnqueueGsRing(const GS_RING_ENTRY& entry)
+{
+	uint64 w = m_gsRingWritePos.load(std::memory_order_relaxed);
+	if((w - m_gsRingCachedRead) >= GS_RING_SIZE)
+	{
+		m_gsRingCachedRead = m_gsRingReadPos.load(std::memory_order_acquire);
+		if((w - m_gsRingCachedRead) >= GS_RING_SIZE)
+		{
+			while((w - m_gsRingCachedRead) >= GS_RING_SIZE)
+			{
+				std::unique_lock lk(m_gsWakeMutex);
+				m_gsProducerWaitingSpace.store(true, std::memory_order_seq_cst);
+				if(m_gsWorkerSleeping.load(std::memory_order_seq_cst))
+				{
+					m_gsWakeCond.notify_one();
+				}
+				m_gsRingCachedRead = m_gsRingReadPos.load(std::memory_order_seq_cst);
+				if((w - m_gsRingCachedRead) >= GS_RING_SIZE)
+				{
+					m_gsSpaceCond.wait(lk);
+					m_gsRingCachedRead = m_gsRingReadPos.load(std::memory_order_acquire);
+				}
+				m_gsProducerWaitingSpace.store(false, std::memory_order_relaxed);
+			}
+		}
+	}
+
+	m_gsRing[w & GS_RING_MASK] = entry;
+	m_gsRingWritePos.store(w + 1, std::memory_order_seq_cst);
+	WakeGsWorker();
+}
+
+void CGSHandler::ExecuteGsRingEntry(const GS_RING_ENTRY& entry)
+{
+	switch(entry.cmd)
+	{
+	case GS_CMD_WRITE_BUF:
+	{
+		uint32 bufIdx = static_cast<uint32>(entry.packed >> 60);
+		uint32 startIdx = static_cast<uint32>((entry.packed >> 30) & 0x3FFFFFFFU);
+		uint32 count = static_cast<uint32>(entry.packed & 0x3FFFFFFFU);
+		const RegisterWrite* bufferStart = m_writeBuffers[bufIdx] + startIdx;
+		SubmitWriteBufferImpl(bufferStart, bufferStart + count);
+		break;
+	}
+	case GS_CMD_IMAGE_DATA:
+	{
+		auto* pkt = entry.pkt;
+		if(pkt->bufferStart != pkt->bufferEnd)
+		{
+			SubmitWriteBufferImpl(pkt->bufferStart, pkt->bufferEnd);
+		}
+		const uint8* imgData = reinterpret_cast<const uint8*>(pkt) + sizeof(IMAGE_PACKET_HEADER);
+		uint32 imgLen = pkt->length;
+		bool isHeap = (pkt->heapAllocated != 0);
+#ifdef DEBUGGER_INCLUDED
+		if(m_frameDump)
+		{
+			m_frameDump->AddImagePacket(imgData, imgLen);
+		}
+#endif
+		FeedImageDataImpl(imgData, imgLen);
+		if(isHeap)
+		{
+			delete[] reinterpret_cast<uint8*>(pkt);
+		}
+		break;
+	}
+	case GS_CMD_FRAME_DONE:
+	{
+		MarkNewFrame();
+		bool notifyWaiter = false;
+		{
+			std::lock_guard lk(m_frameDoneMutex);
+			assert(m_framesInFlight != 0);
+			int prev = m_framesInFlight.fetch_sub(1, std::memory_order_release);
+			notifyWaiter = (prev >= MAX_INFLIGHT_FRAMES);
+		}
+		if(notifyWaiter)
+		{
+			m_frameDoneCond.notify_one();
+		}
+		break;
+	}
+	case GS_CMD_FLIP:
+	{
+		if((entry.arg0 != 0) || m_regsDirty)
+		{
+			FlipImpl(entry.disp);
+		}
+		m_regsDirty = false;
+		break;
+	}
+	default:
+		assert(false);
+		break;
+	}
+}
+
 void CGSHandler::ThreadProc()
 {
 	ThreadAffinity::ApplyCurrentThread(ThreadAffinity::Role::GsWorker);
+	uint64 r = 0;
 	while(!m_threadDone)
 	{
-		m_mailBox.WaitForCall();
-		m_mailBox.ReceiveAllCalls();
+		bool didWork = false;
+		uint64 w = m_gsRingWritePos.load(std::memory_order_acquire);
+		while(r < w)
+		{
+			ExecuteGsRingEntry(m_gsRing[r & GS_RING_MASK]);
+			r++;
+			if(((r & 15U) == 0) || (r >= w))
+			{
+				m_gsRingReadPos.store(r, std::memory_order_seq_cst);
+				if(m_gsProducerWaitingSpace.load(std::memory_order_seq_cst))
+				{
+					std::lock_guard lk(m_gsWakeMutex);
+					m_gsSpaceCond.notify_one();
+				}
+				w = m_gsRingWritePos.load(std::memory_order_acquire);
+			}
+			didWork = true;
+		}
+
+		if(m_mailBox.IsPendingAtomic())
+		{
+			m_mailBox.ReceiveCall();
+			continue;
+		}
+		if(didWork) continue;
+
+		bool gotWork = false;
+		for(int spin = 0; spin < 512; spin++)
+		{
+			if((m_gsRingWritePos.load(std::memory_order_acquire) != r) ||
+			   m_mailBox.IsPendingAtomic() ||
+			   m_threadDone)
+			{
+				gotWork = true;
+				break;
+			}
+			for(int k = 0; k < 8; k++)
+			{
+				GsCpuPause();
+			}
+		}
+		if(gotWork) continue;
+
+		std::unique_lock lk(m_gsWakeMutex);
+		m_gsWorkerSleeping.store(true, std::memory_order_seq_cst);
+		if(!m_threadDone &&
+		   (r == m_gsRingWritePos.load(std::memory_order_seq_cst)) &&
+		   !m_mailBox.IsPendingAtomic())
+		{
+			m_gsWakeCond.wait(lk);
+		}
+		m_gsWorkerSleeping.store(false, std::memory_order_relaxed);
 	}
 }
 

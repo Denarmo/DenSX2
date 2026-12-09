@@ -49,6 +49,28 @@ namespace GSH_Vulkan
 			return TryGetPipeline(key);
 		}
 
+		bool TryRegisterPipeline(const KeyType& key, const PIPELINE& pipeline)
+		{
+			if(TryGetPipeline(key) != nullptr) return false;
+			m_pipelines.insert(std::make_pair(key, pipeline));
+			return true;
+		}
+
+		void DestroyPipeline(const PIPELINE& pipeline) const
+		{
+			if(pipeline.pipeline != VK_NULL_HANDLE)
+			{
+				m_device->vkDestroyPipeline(*m_device, pipeline.pipeline, nullptr);
+			}
+			if(pipeline.ownsLayouts)
+			{
+				if(pipeline.pipelineLayout != VK_NULL_HANDLE)
+					m_device->vkDestroyPipelineLayout(*m_device, pipeline.pipelineLayout, nullptr);
+				if(pipeline.descriptorSetLayout != VK_NULL_HANDLE)
+					m_device->vkDestroyDescriptorSetLayout(*m_device, pipeline.descriptorSetLayout, nullptr);
+			}
+		}
+
 	private:
 		typedef std::unordered_map<KeyType, PIPELINE> PipelineMap;
 

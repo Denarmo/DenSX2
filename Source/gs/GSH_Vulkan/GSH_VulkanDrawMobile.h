@@ -1,6 +1,11 @@
 #pragma once
 
 #include <cfloat>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
 #include "GSH_VulkanDraw.h"
 
 namespace GSH_Vulkan
@@ -68,6 +73,7 @@ namespace GSH_Vulkan
 			int32 loadedX0 = 0, loadedY0 = 0, loadedX1 = 0, loadedY1 = 0;
 			int32 dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = 0, dirtyY1 = 0;
 			std::pair<uint64, uint64> gsRange = {0, 0};
+			uint64 vramMask = 0;
 			uint64 lastUsedSeq = 0;
 		};
 
@@ -88,10 +94,13 @@ namespace GSH_Vulkan
 			int32 loadedX0 = 0, loadedY0 = 0, loadedX1 = 0, loadedY1 = 0;
 			int32 dirtyX0 = 0, dirtyY0 = 0, dirtyX1 = 0, dirtyY1 = 0;
 			std::pair<uint64, uint64> gsRange = {0, 0};
+			uint64 vramMask = 0;
 			uint64 lastUsedSeq = 0;
 		};
 
 		static uint32 CanonicalFbFormat(uint32 psm);
+		static uint64 RangeToVramMask(uint64 begin, uint64 end);
+		void RebuildResidentVramMasks();
 
 		void EnsureColorSlotAllocated(uint32 slotIdx);
 		void EnsureDepthSlotAllocated(uint32 slotIdx);
@@ -122,8 +131,42 @@ namespace GSH_Vulkan
 		SHARED_LAYOUT m_loadStoreLayout;
 		uint32 GetDrawLayoutIndex(const PIPELINE_CAPS&) const;
 
-		PIPELINE CreateDrawPipeline(const PIPELINE_CAPS&, uint32 passMode);
+		PIPELINE CreateDrawPipeline(const PIPELINE_CAPS&, uint32 passMode, VkPipelineCache pipelineCacheOverride = VK_NULL_HANDLE);
 		Framework::Vulkan::CShaderModule CreateDrawFragmentShader(const PIPELINE_CAPS&, uint32 passMode);
+
+		struct PSO_KEY
+		{
+			PipelineCapsInt caps = 0;
+			uint32 passMode = 0;
+			bool operator==(const PSO_KEY& o) const
+			{
+				return (caps == o.caps) && (passMode == o.passMode);
+			}
+		};
+		struct PSO_KEY_HASH
+		{
+			size_t operator()(const PSO_KEY& k) const
+			{
+				return static_cast<size_t>(k.caps ^ (static_cast<uint64>(k.passMode) * 0x9E3779B97F4A7C15ULL));
+			}
+		};
+		struct PSO_JOB
+		{
+			PIPELINE_CAPS caps;
+			uint32 passMode = 0;
+		};
+		struct PSO_RESULT
+		{
+			PipelineCapsInt caps = 0;
+			uint32 passMode = 0;
+			PIPELINE pipeline;
+		};
+		void StartPsoWorkers();
+		void StopPsoWorkers();
+		void PsoWorkerProc(uint32 workerIndex);
+		void EnqueuePsoJob(const PIPELINE_CAPS& caps, uint32 passMode, bool highPriority = false);
+		void DrainReadyPipelines(uint64 budgetNs = 6000000ULL);
+		void EnqueueWarmupPipelines();
 
 		struct HW_BLEND_CONFIG
 		{
@@ -179,6 +222,21 @@ namespace GSH_Vulkan
 		RESIDENT_COLOR_SLOT m_residentColors[RESIDENT_COLOR_SLOTS];
 		RESIDENT_DEPTH_STATE m_residentDepths[RESIDENT_DEPTH_SLOTS];
 		uint64 m_residentSeq = 0;
+		uint64 m_residentColorValidMask = 0;
+		uint64 m_residentColorDirtyMask = 0;
+		uint64 m_residentDepthValidMask = 0;
+		uint64 m_residentDepthDirtyMask = 0;
+
+		Framework::Vulkan::CShaderModule m_drawVertexShaders[3];
+		std::vector<std::thread> m_psoWorkers;
+		std::vector<VkPipelineCache> m_psoWorkerCaches;
+		std::mutex m_psoQueueMutex;
+		std::condition_variable m_psoQueueCond;
+		std::deque<PSO_JOB> m_psoQueue;
+		std::unordered_set<PSO_KEY, PSO_KEY_HASH> m_psoQueuedKeys;
+		bool m_psoStop = false;
+		std::mutex m_psoDoneMutex;
+		std::vector<PSO_RESULT> m_psoCompleted;
 
 		//Draws are recorded when the render pass ends, once the area they touch is known: the pass
 		//then loads, renders and stores only that area instead of the whole scissor.
@@ -259,6 +317,8 @@ namespace GSH_Vulkan
 		float m_renderPassMinY = FLT_MAX;
 		float m_renderPassMaxX = -FLT_MAX;
 		float m_renderPassMaxY = -FLT_MAX;
+		uint32 m_chunkDraws = 0;
+		uint32 m_chunkPasses = 0;
 		bool m_statsEnabled = false;
 		STATS m_stats;
 	};

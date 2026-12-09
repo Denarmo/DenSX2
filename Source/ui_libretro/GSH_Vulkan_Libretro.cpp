@@ -267,6 +267,7 @@ void CGSH_Vulkan_Libretro::FlipImpl(const DISPLAY_INFO& dispInfo)
 		}
 	}
 
+	WaitAllSubmitsDispatched();
 	m_present->SetPresentationViewport(GetPresentationViewport());
 	m_present->DoPresentOffscreen(dispInfo, target, m_presentationWidth, m_presentationHeight);
 

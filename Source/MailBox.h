@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -34,6 +35,16 @@ public:
 		DecayF copy(std::forward<F>(fn));
 		std::memcpy(message.smallStorage, &copy, sizeof(DecayF));
 		PushMessage(std::move(message));
+	}
+
+	void SetWakeCallback(std::function<void()> callback)
+	{
+		m_wakeCallback = std::move(callback);
+	}
+
+	bool IsPendingAtomic() const
+	{
+		return m_pendingAtomic.load(std::memory_order_acquire);
 	}
 
 	void FlushCalls();
@@ -73,4 +84,6 @@ private:
 	unsigned int m_waiters = 0;
 	//A wake was sent and no receiver has woken up since: more calls don't need another one
 	bool m_wakeSent = false;
+	std::atomic<bool> m_pendingAtomic{false};
+	std::function<void()> m_wakeCallback;
 };

@@ -109,6 +109,26 @@ namespace GSH_Vulkan
 		{
 			return m_curVertexBufferPtr + m_passVertexEnd;
 		}
+		inline uint32 GetCurrentVertexOffset() const
+		{
+			return m_passVertexEnd;
+		}
+		inline void RecordQuadCache(uint32 vertexStart, float x1, float y1, float x2, float y2)
+		{
+			if(!m_draw0QuadCache.valid && (vertexStart == m_passVertexStart))
+			{
+				m_draw0QuadCache.valid = true;
+				m_draw0QuadCache.vertexStart = vertexStart;
+				m_draw0QuadCache.rx0 = (x1 < x2) ? x1 : x2;
+				m_draw0QuadCache.rx1 = (x1 > x2) ? x1 : x2;
+				m_draw0QuadCache.ry0 = (y1 < y2) ? y1 : y2;
+				m_draw0QuadCache.ry1 = (y1 > y2) ? y1 : y2;
+			}
+		}
+		inline void InvalidateQuadCache()
+		{
+			m_draw0QuadCache.valid = false;
+		}
 		inline uint32 GetRemainingVertices() const
 		{
 			return MAX_VERTEX_COUNT - m_passVertexEnd;
@@ -341,6 +361,14 @@ namespace GSH_Vulkan
 		uint32 m_passVertexStart = 0;
 		uint32 m_passVertexEnd = 0;
 		bool m_renderPassBegun = false;
+
+		struct DRAW0_QUAD_CACHE
+		{
+			bool valid = false;
+			uint32 vertexStart = 0;
+			float rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
+		};
+		DRAW0_QUAD_CACHE m_draw0QuadCache;
 
 		float m_curDrawMinX = 3.402823466e+38f;
 		float m_curDrawMinY = 3.402823466e+38f;

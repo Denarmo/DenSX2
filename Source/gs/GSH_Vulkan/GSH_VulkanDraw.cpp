@@ -296,6 +296,7 @@ void CDraw::PostFlushFrameCommandBuffer()
 	//EndFrame increments m_currentFrame immediately after PostFlushFrameCommandBuffer().
 	m_curVertexBufferPtr = m_frames[(m_frameCommandBuffer->GetCurrentFrame() + 1) % MAX_FRAMES].vertexBufferPtr;
 	m_passVertexStart = m_passVertexEnd = 0;
+	m_draw0QuadCache.valid = false;
 	m_curDrawMinX = m_curDrawMinY = 3.402823466e+38f;
 	m_curDrawMaxX = m_curDrawMaxY = -3.402823466e+38f;
 	m_mipParamsIndex = 0;

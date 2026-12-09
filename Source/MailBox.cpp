@@ -55,6 +55,7 @@ void CMailBox::SendCall(const FunctionType& function, bool waitForCompletion)
 
 		std::lock_guard callLock(m_callMutex);
 		m_calls.push_back(std::move(message));
+		m_pendingAtomic.store(true, std::memory_order_seq_cst);
 		wake = (m_waiters != 0) && !m_wakeSent;
 		m_wakeSent |= wake;
 	}
@@ -62,6 +63,10 @@ void CMailBox::SendCall(const FunctionType& function, bool waitForCompletion)
 	if(wake)
 	{
 		m_waitCondition.notify_all();
+	}
+	if(m_wakeCallback)
+	{
+		m_wakeCallback();
 	}
 
 	if(waitForCompletion)
@@ -76,6 +81,7 @@ void CMailBox::PushMessage(MESSAGE&& message)
 	{
 		std::lock_guard callLock(m_callMutex);
 		m_calls.push_back(std::move(message));
+		m_pendingAtomic.store(true, std::memory_order_seq_cst);
 		wake = (m_waiters != 0) && !m_wakeSent;
 		m_wakeSent |= wake;
 	}
@@ -83,6 +89,10 @@ void CMailBox::PushMessage(MESSAGE&& message)
 	if(wake)
 	{
 		m_waitCondition.notify_all();
+	}
+	if(m_wakeCallback)
+	{
+		m_wakeCallback();
 	}
 }
 
@@ -114,12 +124,17 @@ void CMailBox::ReceiveCall()
 	MESSAGE message;
 	{
 		std::lock_guard callLock(m_callMutex);
-		if(m_readIndex >= m_calls.size()) return;
+		if(m_readIndex >= m_calls.size())
+		{
+			m_pendingAtomic.store(false, std::memory_order_seq_cst);
+			return;
+		}
 		message = std::move(m_calls[m_readIndex++]);
 		if(m_readIndex >= m_calls.size())
 		{
 			m_calls.clear();
 			m_readIndex = 0;
+			m_pendingAtomic.store(false, std::memory_order_seq_cst);
 		}
 	}
 	DispatchMessage(message);
@@ -136,12 +151,14 @@ void CMailBox::ReceiveAllCalls()
 			{
 				m_calls.clear();
 				m_readIndex = 0;
+				m_pendingAtomic.store(false, std::memory_order_seq_cst);
 				return;
 			}
 			m_dispatchCalls.clear();
 			m_dispatchCalls.swap(m_calls);
 			startIndex = m_readIndex;
 			m_readIndex = 0;
+			m_pendingAtomic.store(false, std::memory_order_seq_cst);
 		}
 		for(size_t i = startIndex; i < m_dispatchCalls.size(); i++)
 		{

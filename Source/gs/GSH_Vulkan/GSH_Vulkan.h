@@ -84,6 +84,7 @@ protected:
 	//When set, the physical device to use instead of the one chosen in the settings.
 	VkPhysicalDevice m_physicalDeviceOverride = VK_NULL_HANDLE;
 	GSH_Vulkan::PresentPtr m_present;
+	void WaitAllSubmitsDispatched();
 
 private:
 	struct CLUTKEY : public convertible<uint64>

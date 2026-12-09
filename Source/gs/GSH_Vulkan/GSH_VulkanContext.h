@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -102,8 +103,10 @@ namespace GSH_Vulkan
 		static constexpr uint32 SPIRV_CACHE_MAGIC = 0x56505344U; //"DSPV"
 		static constexpr uint32 SPIRV_CACHE_VERSION = 9U;        //Bump when shader codegen changes
 		std::string spirvCachePath;
+		mutable std::mutex spirvCacheMutex;
 		std::unordered_map<SPIRV_CACHE_KEY, std::vector<uint32>, SPIRV_CACHE_KEY_HASH> spirvCache;
 		bool spirvCacheDirty = false;
+		std::vector<uint8> initialPipelineCacheData;
 
 		uint32 GetSpirvCapsMask() const
 		{
@@ -116,6 +119,7 @@ namespace GSH_Vulkan
 
 		void LoadSpirvCache(const std::string& path)
 		{
+			std::lock_guard<std::mutex> lock(spirvCacheMutex);
 			spirvCachePath = path;
 			spirvCache.clear();
 			spirvCacheDirty = false;
@@ -146,16 +150,35 @@ namespace GSH_Vulkan
 			}
 		}
 
+		std::vector<SPIRV_CACHE_KEY> GetSpirvCacheKeys() const
+		{
+			std::lock_guard<std::mutex> lock(spirvCacheMutex);
+			std::vector<SPIRV_CACHE_KEY> keys;
+			keys.reserve(spirvCache.size());
+			for(const auto& kv : spirvCache)
+			{
+				keys.push_back(kv.first);
+			}
+			return keys;
+		}
+
 		void SaveSpirvCache()
 		{
-			if(!spirvCacheDirty || spirvCachePath.empty() || spirvCache.empty()) return;
-			std::string tmpPath = spirvCachePath + ".tmp";
+			std::unordered_map<SPIRV_CACHE_KEY, std::vector<uint32>, SPIRV_CACHE_KEY_HASH> snapshot;
+			std::string path;
+			{
+				std::lock_guard<std::mutex> lock(spirvCacheMutex);
+				if(!spirvCacheDirty || spirvCachePath.empty() || spirvCache.empty()) return;
+				snapshot = spirvCache;
+				path = spirvCachePath;
+			}
+			std::string tmpPath = path + ".tmp";
 			{
 				std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
 				if(!out) return;
-				uint32 header[4] = {SPIRV_CACHE_MAGIC, SPIRV_CACHE_VERSION, GetSpirvCapsMask(), static_cast<uint32>(spirvCache.size())};
+				uint32 header[4] = {SPIRV_CACHE_MAGIC, SPIRV_CACHE_VERSION, GetSpirvCapsMask(), static_cast<uint32>(snapshot.size())};
 				out.write(reinterpret_cast<const char*>(header), sizeof(header));
-				for(const auto& kv : spirvCache)
+				for(const auto& kv : snapshot)
 				{
 					uint32 wordCount = static_cast<uint32>(kv.second.size());
 					out.write(reinterpret_cast<const char*>(&kv.first.kind), sizeof(kv.first.kind));
@@ -166,10 +189,14 @@ namespace GSH_Vulkan
 				}
 				if(!out) return;
 			}
-			std::remove(spirvCachePath.c_str());
-			if(std::rename(tmpPath.c_str(), spirvCachePath.c_str()) == 0)
+			std::remove(path.c_str());
+			if(std::rename(tmpPath.c_str(), path.c_str()) == 0)
 			{
-				spirvCacheDirty = false;
+				std::lock_guard<std::mutex> lock(spirvCacheMutex);
+				if(spirvCache.size() == snapshot.size())
+				{
+					spirvCacheDirty = false;
+				}
 			}
 		}
 
@@ -177,24 +204,48 @@ namespace GSH_Vulkan
 		Framework::Vulkan::CShaderModule GetOrCreateShaderModule(uint32 kind, uint32 passMode, uint64 caps, uint32 patchFlags, BuildFn&& buildFn)
 		{
 			SPIRV_CACHE_KEY key{kind, passMode, caps};
-			auto it = spirvCache.find(key);
-			if(it != spirvCache.end())
+			std::vector<uint32> cachedWords;
+			{
+				std::lock_guard<std::mutex> lock(spirvCacheMutex);
+				auto it = spirvCache.find(key);
+				if(it != spirvCache.end())
+				{
+					cachedWords = it->second;
+				}
+			}
+			if(!cachedWords.empty())
 			{
 				Framework::CMemStream cachedStream;
-				cachedStream.Write(it->second.data(), it->second.size() * sizeof(uint32));
+				cachedStream.Write(cachedWords.data(), cachedWords.size() * sizeof(uint32));
 				cachedStream.Seek(0, Framework::STREAM_SEEK_SET);
 				return Framework::Vulkan::CShaderModule(device, cachedStream);
 			}
 			Framework::CMemStream rawStream;
 			buildFn(rawStream);
 			std::vector<uint32> patchedWords;
-			auto mod = CreateShaderModuleWithOut(rawStream, patchFlags, patchedWords);
+			const auto* words = reinterpret_cast<const uint32*>(rawStream.GetBuffer());
+			size_t count = rawStream.GetSize() / sizeof(uint32);
+			if(count >= 5)
+			{
+				PatchSpirvWords(words, count, patchFlags, patchedWords);
+			}
+			else
+			{
+				patchedWords.assign(words, words + count);
+			}
+			Framework::CMemStream out;
+			out.Write(patchedWords.data(), patchedWords.size() * sizeof(uint32));
+			out.Seek(0, Framework::STREAM_SEEK_SET);
 			if(!patchedWords.empty())
 			{
-				spirvCache.emplace(key, std::move(patchedWords));
-				spirvCacheDirty = true;
+				std::lock_guard<std::mutex> lock(spirvCacheMutex);
+				if(spirvCache.find(key) == spirvCache.end())
+				{
+					spirvCache.emplace(key, std::move(patchedWords));
+					spirvCacheDirty = true;
+				}
 			}
-			return mod;
+			return Framework::Vulkan::CShaderModule(device, out);
 		}
 
 		Framework::Vulkan::CShaderModule CreateShaderModuleWithOut(Framework::CMemStream& stream, uint32 patchFlags, std::vector<uint32>& outPatchedWords)

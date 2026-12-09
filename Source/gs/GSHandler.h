@@ -1176,5 +1176,48 @@ protected:
 	bool m_flipped = false;
 
 private:
+	struct alignas(16) IMAGE_PACKET_HEADER
+	{
+		const RegisterWrite* bufferStart;
+		const RegisterWrite* bufferEnd;
+		uint32 length;
+		uint32 heapAllocated;
+	};
+	static_assert(sizeof(IMAGE_PACKET_HEADER) == 32, "IMAGE_PACKET_HEADER must be 32 bytes.");
+
+	enum GS_RING_CMD : uint32
+	{
+		GS_CMD_WRITE_BUF = 0,
+		GS_CMD_IMAGE_DATA = 1,
+		GS_CMD_FRAME_DONE = 2,
+		GS_CMD_FLIP = 3,
+	};
+
+	struct GS_RING_ENTRY
+	{
+		GS_RING_CMD cmd = GS_CMD_WRITE_BUF;
+		uint32 arg0 = 0;
+		uint64 packed = 0;
+		IMAGE_PACKET_HEADER* pkt = nullptr;
+		DISPLAY_INFO disp{};
+	};
+
+	static constexpr uint32 GS_RING_SIZE = 4096;
+	static constexpr uint32 GS_RING_MASK = GS_RING_SIZE - 1;
+
+	void EnqueueGsRing(const GS_RING_ENTRY& entry);
+	void ExecuteGsRingEntry(const GS_RING_ENTRY& entry);
+	void WakeGsWorker();
+
+	GS_RING_ENTRY* m_gsRing = nullptr;
+	alignas(128) std::atomic<uint64> m_gsRingWritePos{0};
+	uint64 m_gsRingCachedRead = 0;
+	alignas(128) std::atomic<uint64> m_gsRingReadPos{0};
+	alignas(128) std::atomic<bool> m_gsWorkerSleeping{false};
+	alignas(128) std::atomic<bool> m_gsProducerWaitingSpace{false};
+	std::mutex m_gsWakeMutex;
+	std::condition_variable m_gsWakeCond;
+	std::condition_variable m_gsSpaceCond;
+
 	CMailBox m_mailBox;
 };

@@ -123,7 +123,7 @@ Framework::Vulkan::CInstance CGSH_Vulkan::CreateInstance(bool useValidationLayer
 #if GSH_VULKAN_IS_DESKTOP
 	appInfo.apiVersion = VK_API_VERSION_1_2;
 #elif GSH_VULKAN_IS_MOBILE
-	appInfo.apiVersion = VK_API_VERSION_1_0;
+	appInfo.apiVersion = VK_API_VERSION_1_1;
 #else
 #error Unsupported Vulkan flavor
 #endif
@@ -230,7 +230,26 @@ void CGSH_Vulkan::InitializeImpl()
 		cacheInfo.pInitialData = cacheData.empty() ? nullptr : cacheData.data();
 		if(m_context->device.vkCreatePipelineCache(m_context->device, &cacheInfo, nullptr, &m_context->pipelineCache) != VK_SUCCESS)
 		{
-			m_context->pipelineCache = VK_NULL_HANDLE;
+			if(!m_devicePipelineCachePath.empty() && !cacheData.empty())
+			{
+				std::remove(m_devicePipelineCachePath.c_str());
+				cacheData.clear();
+				m_pipelineCacheSavedSize = 0;
+				cacheInfo.initialDataSize = 0;
+				cacheInfo.pInitialData = nullptr;
+				if(m_context->device.vkCreatePipelineCache(m_context->device, &cacheInfo, nullptr, &m_context->pipelineCache) != VK_SUCCESS)
+				{
+					m_context->pipelineCache = VK_NULL_HANDLE;
+				}
+			}
+			else
+			{
+				m_context->pipelineCache = VK_NULL_HANDLE;
+			}
+		}
+		if(m_context->pipelineCache != VK_NULL_HANDLE)
+		{
+			m_context->initialPipelineCacheData = std::move(cacheData);
 		}
 	}
 
@@ -332,6 +351,7 @@ void CGSH_Vulkan::ReleaseImpl()
 	ResetImpl();
 
 	//Flush any pending rendering commands
+	m_frameCommandBuffer->WaitAllSubmitsDispatched();
 	m_context->device.vkQueueWaitIdle(m_context->queue);
 
 	m_clutLoad.reset();
@@ -613,8 +633,17 @@ void CGSH_Vulkan::MarkNewFrame()
 	CGSHandler::MarkNewFrame();
 }
 
+void CGSH_Vulkan::WaitAllSubmitsDispatched()
+{
+	if(m_frameCommandBuffer)
+	{
+		m_frameCommandBuffer->WaitAllSubmitsDispatched();
+	}
+}
+
 void CGSH_Vulkan::FlipImpl(const DISPLAY_INFO& dispInfo)
 {
+	m_frameCommandBuffer->WaitAllSubmitsDispatched();
 	if(m_present && m_context->surface)
 	{
 		m_present->SetPresentationViewport(GetPresentationViewport());
@@ -946,6 +975,10 @@ Framework::Vulkan::CDevice CGSH_Vulkan::CreateDeviceObject(const Framework::Vulk
 				else if(hasExt("VK_EXT_load_store_op_none"))
 				{
 					enabledExtensions.push_back("VK_EXT_load_store_op_none");
+				}
+				if((props.apiVersion < VK_API_VERSION_1_1) && has16BitStorage && hasExt(VK_KHR_16BIT_STORAGE_EXTENSION_NAME))
+				{
+					enabledExtensions.push_back(VK_KHR_16BIT_STORAGE_EXTENSION_NAME);
 				}
 			}
 		}
@@ -2075,6 +2108,7 @@ void CGSH_Vulkan::Prim_Sprite()
 	{
 		m_draw->UpdateDrawBounds(x1, y1);
 		m_draw->UpdateDrawBounds(x2, y2);
+		uint32 quadVertexStart = m_draw->GetCurrentVertexOffset();
 		auto* dst = m_draw->ReserveVertices(6);
 		dst[0] = {x1, y1, z, color, s[0], t[0], 1, f};
 		dst[1] = {x2, y1, z, color, s[1], t[0], 1, f};
@@ -2082,6 +2116,7 @@ void CGSH_Vulkan::Prim_Sprite()
 		dst[3] = {x1, y2, z, color, s[0], t[1], 1, f};
 		dst[4] = {x2, y1, z, color, s[1], t[0], 1, f};
 		dst[5] = {x2, y2, z, color, s[1], t[1], 1, f};
+		m_draw->RecordQuadCache(quadVertexStart, x1, y1, x2, y2);
 	}
 }
 
@@ -2743,6 +2778,7 @@ void CGSH_Vulkan::ProcessLocalToHostTransfer()
 		if(!transfer->second.IsRecurring())
 		{
 			m_frameCommandBuffer->Flush();
+			m_frameCommandBuffer->WaitAllSubmitsDispatched();
 			m_context->device.vkQueueWaitIdle(m_context->queue);
 		}
 
@@ -2848,6 +2884,7 @@ void CGSH_Vulkan::WriteBackMemoryCache()
 {
 	m_draw->InvalidateAllResidentMemory();
 	m_frameCommandBuffer->Flush();
+	m_frameCommandBuffer->WaitAllSubmitsDispatched();
 	m_context->device.vkQueueWaitIdle(m_context->queue);
 
 	m_context->memoryBuffer.Write(m_context->queue, m_context->commandBufferPool,
@@ -2858,6 +2895,7 @@ void CGSH_Vulkan::SyncMemoryCache()
 {
 	m_draw->FlushAllResidentMemory();
 	m_frameCommandBuffer->Flush();
+	m_frameCommandBuffer->WaitAllSubmitsDispatched();
 	m_context->device.vkQueueWaitIdle(m_context->queue);
 
 	m_context->memoryBuffer.Read(m_context->queue, m_context->commandBufferPool,
