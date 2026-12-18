@@ -21,12 +21,12 @@ do
 	-DANDROID_NDK=${ANDROID_NDK} \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_TOOLCHAIN_FILE=${ANDROID_TOOLCHAIN_FILE} \
-	-DANDROID_NATIVE_API_LEVEL=19 \
+	-DANDROID_NATIVE_API_LEVEL=24 \
 	-DANDROID_STL=c++_static \
 	-DANDROID_TOOLCHAIN=clang \
 	-DCMAKE_MAKE_PROGRAM=${NINJA_EXE}
 	
-	cmake --build . --target play_libretro
-	${STRIP} --strip-all -o ../play_libretro_${ABI}_android.so Source/ui_libretro/play_libretro_android.so
+	cmake --build . --target densx2_libretro
+	${STRIP} --strip-all -o ../densx2_libretro_${ABI}_android.so Source/ui_libretro/densx2_libretro_android.so
 	popd
 done
